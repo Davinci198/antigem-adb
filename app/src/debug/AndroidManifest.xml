@@ -3,4 +3,14 @@
      another machine's debug key could not be installed over one already on the phone. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
-    tools:remove="android:sharedUserId" />
+    tools:remove="android:sharedUserId">
+    <application>
+        <!-- Starts the loopback diagnostics endpoint (see DebugServer) before the UI exists. Debug-only source set:
+             the release APK does not carry the class or this entry. -->
+        <provider
+            android:name="ai.antigem.debug.DebugBootstrapProvider"
+            android:authorities="${applicationId}.debug-bootstrap"
+            android:exported="false"
+            android:enabled="true" />
+    </application>
+</manifest>
