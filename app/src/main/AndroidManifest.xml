@@ -63,6 +63,14 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Gemini">
+        <!-- The loopback diagnostics endpoint (ai.antigem.debug.DebugServer), for `adb forward` + curl instead of
+             taps and logcat. It starts only when the build allows it: always in debug builds, and in a release
+             built with -PdebugEndpointInRelease=true (BuildConfig.DEBUG_ENDPOINT). Inert in an official release. -->
+        <provider
+            android:name="ai.antigem.debug.DebugBootstrapProvider"
+            android:authorities="${applicationId}.debug-bootstrap"
+            android:exported="false"
+            android:enabled="true" />
         <!-- WorkManager sets itself up on first use from AntiGemApplication.workManagerConfiguration, not from the
              startup provider: Android may create the app without running providers first (it crashed then). Only
              WorkManager's entry is removed; the provider's other startup entries stay. -->

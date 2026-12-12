@@ -26,7 +26,8 @@ import kotlin.concurrent.thread
  * files and answer with them.
  *
  * Scope and safety:
- * - compiled into **debug builds only** (`app/src/debug`), so the shipped `ai.antigem` never carries it;
+ * - started only when the build allows it: always in a debug build, and in a release built with
+ *   `-PdebugEndpointInRelease=true` (`BuildConfig.DEBUG_ENDPOINT`), so an official release never serves it;
  * - binds `127.0.0.1`. Loopback is *not* an app boundary on Android — every app shares the network namespace — so
  *   the token, not the address, is what keeps other apps out;
  * - a random token per launch, announced once to logcat and re-announced at most once a minute, required on every
@@ -72,11 +73,10 @@ object DebugServer {
     @Synchronized
     fun start(context: Context): Boolean {
         if (started) return true
-        // Belt and braces: this source set is debug-only, but a copy into `main` must not ship a live
-        // token endpoint inside the release app.
-        val flags = context.applicationInfo.flags
-        if ((flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
-            lastStartError = "not a debuggable build"
+        // Compiled into debug builds, and into a release build only when it was built with
+        // -PdebugEndpointInRelease=true (BuildConfig.DEBUG_ENDPOINT): an official release never carries it.
+        if (!ai.antigem.BuildConfig.DEBUG && !ai.antigem.BuildConfig.DEBUG_ENDPOINT) {
+            lastStartError = "the debug endpoint is not compiled into this build"
             Log.w(TAG, lastStartError!!)
             return false
         }

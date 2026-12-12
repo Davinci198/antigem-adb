@@ -9,6 +9,13 @@
 // checkVersionJson task, before every build.
 val versionFile = rootProject.file("version.json")
 
+/**
+ * Local builds only: also compile the loopback diagnostics endpoint (`app/src/debug`) into the release
+ * APK. Off by default - an official release must not carry an endpoint that can read the app's files.
+ * Enable with `-PdebugEndpointInRelease=true`.
+ */
+val debugEndpointInRelease = (project.findProperty("debugEndpointInRelease") as String?)?.toBoolean() ?: false
+
 class ReleaseVersion(val code: Int, val name: String, val isBeta: Boolean)
 
 fun versionJsonError(message: String): Nothing = throw GradleException("version.json: $message")
@@ -188,6 +195,11 @@ android {
     // a beta release is "AntiGem Beta" on the home screen (src/beta/res); debug builds stay "AntiGem Dev"
     if (isBetaBuild) sourceSets.getByName("release").res.srcDir("src/beta/res")
 
+    // The endpoint (ai.antigem.debug) is compiled into every variant so that a release can be inspected on the
+    // phone, and starts only when BuildConfig.DEBUG_ENDPOINT is set: always in debug, opt-in for a release (see
+    // debugEndpointInRelease above). Its provider sits in the main manifest for the same reason: in an official
+    // release the class is present but never serves, so nothing is exposed.
+
     signingConfigs {
         create("release") {
             storeFile = file("release.jks")
@@ -206,12 +218,14 @@ android {
             buildConfigField("int", "BROWSER_MCP_PORT", "8768")
             // the Linux bridge for the Ubuntu chroot is packed (see hasChroot)
             buildConfigField("boolean", "HAS_CHROOT", "${hasChroot("debug")}")
+            buildConfigField("boolean", "DEBUG_ENDPOINT", "true")
         }
         release {
             buildConfigField("int", "BRIDGE_PORT", "1236")
             buildConfigField("int", "HUB_PORT", "1237")
             buildConfigField("int", "BROWSER_MCP_PORT", "8767")
             buildConfigField("boolean", "HAS_CHROOT", "${hasChroot("release")}")
+            buildConfigField("boolean", "DEBUG_ENDPOINT", "$debugEndpointInRelease")
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = signingConfigs.getByName("release")

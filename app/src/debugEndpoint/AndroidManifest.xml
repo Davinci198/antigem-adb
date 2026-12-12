@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Release builds made with -PdebugEndpointInRelease=true only: starts the loopback diagnostics endpoint
+     (ai.antigem.debug.DebugServer) with the same lifecycle as a debug build. Kept separate from
+     src/debug/AndroidManifest.xml, which removes sharedUserId - that is right for a debug APK signed with a
+     different key, and wrong here, where the release needs sharedUserId for its Termux companions. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider
+            android:name="ai.antigem.debug.DebugBootstrapProvider"
+            android:authorities="${applicationId}.debug-bootstrap"
+            android:exported="false"
+            android:enabled="true" />
+    </application>
+</manifest>

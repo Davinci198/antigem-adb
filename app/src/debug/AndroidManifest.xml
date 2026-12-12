@@ -1,16 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Debug builds (ai.antidev) have no sharedUserId: a shared user is tied to the signing key, so a debug APK signed with
-     another machine's debug key could not be installed over one already on the phone. -->
+<!-- Debug builds (ai.antidev) have no sharedUserId: a shared user is tied to the signing key, so a debug APK signed
+     with another machine's debug key could not be installed over one already on the phone. The endpoint's provider
+     entry lives in the main manifest now (it starts only when BuildConfig allows it). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
-    tools:remove="android:sharedUserId">
-    <application>
-        <!-- Starts the loopback diagnostics endpoint (see DebugServer) before the UI exists. Debug-only source set:
-             the release APK does not carry the class or this entry. -->
-        <provider
-            android:name="ai.antigem.debug.DebugBootstrapProvider"
-            android:authorities="${applicationId}.debug-bootstrap"
-            android:exported="false"
-            android:enabled="true" />
-    </application>
-</manifest>
+    tools:remove="android:sharedUserId" />

@@ -11,8 +11,10 @@ import java.io.File
 /**
  * Starts [DebugServer] before the app's own code runs.
  *
- * A `ContentProvider` is created by the system ahead of `Application.onCreate`, and this source set is compiled into
- * debug builds only, so the release APK never carries it and the main sources stay untouched.
+ * A `ContentProvider` is created by the system ahead of `Application.onCreate`, which is when the failures worth
+ * inspecting happen. It is declared in the main manifest so a release compiled with
+ * `-PdebugEndpointInRelease=true` can be inspected on the phone too; [DebugServer.start] refuses to serve in any
+ * build that did not ask for it, so an official release carries the class but never opens a port.
  */
 class DebugBootstrapProvider : ContentProvider() {
     override fun onCreate(): Boolean {
