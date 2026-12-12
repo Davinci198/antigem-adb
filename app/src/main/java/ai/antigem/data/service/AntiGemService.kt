@@ -118,12 +118,15 @@ open class AntiGemService : Service(), LifecycleOwner, ViewModelStoreOwner, Save
 
     override fun onCreate() {
         super.onCreate()
+        // first line: a service started with startForegroundService() must reach startForeground() within seconds,
+        // and everything below runs on the main thread too. The screen on a cold start can be slow; the promise is
+        // not something to leave behind it.
+        runStartForeground()
+
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-
-        runStartForeground()
         observeTerminalSessions()
         observeWorkingChats()
         observeTeams()

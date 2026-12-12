@@ -48,6 +48,19 @@ class NetcapVpnService : VpnService() {
     /** Root capture rules are in place (they must be removed when the capture ends). */
     private var rootActive = false
 
+    /**
+     * The promise of startForegroundService() is kept here, before any intent is looked at.
+     *
+     * It used to be kept in the ACTION_START branch only: the notification's Stop and Pause buttons arrive as
+     * ACTION_STOP / ACTION_PAUSE, and a service started with startForegroundService() that handles one of those first
+     * never called startForeground() at all. Android waits a few seconds, then kills the whole app with
+     * ForegroundServiceDidNotStartInTimeException, which is what the crash screen showed.
+     */
+    override fun onCreate() {
+        super.onCreate()
+        startForeground(NOTIF_ID, notification(apps, 0))
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
