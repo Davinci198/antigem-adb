@@ -75,12 +75,14 @@ jobs:
         run: bash scripts/netcap_release/netcap_release.sh ci
 
       - name: Restore Keystore from Secret
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
-          if [ -z "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
+          if [ -z "$KEYSTORE_B64" ]; then
             echo "Error: RELEASE_KEYSTORE_BASE64 secret is missing in GitHub repository settings."
             exit 1
           fi
-          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > app/release.jks
+          printf '%s' "$KEYSTORE_B64" | base64 -d > app/release.jks
 
       - name: Build Release APKs
         run: |
@@ -90,7 +92,9 @@ jobs:
       # R8 mapping of the arm64 APK, to decode its crash stack traces (retrace). The x86_64 build below
       # writes the same path, so copy it now.
       - name: Save arm64 R8 mapping
-        run: zip -j "output/AntiGem-${{ steps.version.outputs.tag }}-mapping.zip" app/build/outputs/mapping/release/mapping.txt
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: zip -j "output/AntiGem-$TAG-mapping.zip" app/build/outputs/mapping/release/mapping.txt
 
       # AntiGem-v<version>-chroot.apk: the arm64 app with the Ubuntu chroot's Linux bridge (rooted phones). The normal
       # APK above leaves that bridge out and installs this one over itself from its chroot page; the chroot app's
@@ -99,7 +103,9 @@ jobs:
         run: ./scripts/build_all_apks.sh --release --chroot
 
       - name: Save chroot R8 mapping
-        run: zip -j "output/AntiGem-${{ steps.version.outputs.tag }}-chroot-mapping.zip" app/build/outputs/mapping/release/mapping.txt
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: zip -j "output/AntiGem-$TAG-chroot-mapping.zip" app/build/outputs/mapping/release/mapping.txt
 
       # AntiGem-v<version>-x86_64.apk, for x86_64 devices (emulators, Intel/AMD Chromebooks), with the chroot's Linux
       # bridge too; the x86_64 app's updater downloads this one. Its bridge links through the Android NDK's clang,
@@ -108,7 +114,9 @@ jobs:
         run: ./scripts/build_all_apks.sh --release --x86_64
 
       - name: Save x86_64 R8 mapping
-        run: zip -j "output/AntiGem-${{ steps.version.outputs.tag }}-x86_64-mapping.zip" app/build/outputs/mapping/release/mapping.txt
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: zip -j "output/AntiGem-$TAG-x86_64-mapping.zip" app/build/outputs/mapping/release/mapping.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -127,13 +135,16 @@ jobs:
       # CHANGELOG.md: every change of every version (version.json keeps only the current one), rebuilt from the
       # history of version.json, for people and AI tools. A push with this token starts no other workflow.
       - name: Update CHANGELOG.md
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           python3 scripts/changelog_history.py
           git add CHANGELOG.md
           if git diff --cached --quiet; then echo "CHANGELOG.md is up to date"; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Update CHANGELOG.md for ${{ steps.version.outputs.tag }}"
+          git commit -m "Update CHANGELOG.md for $TAG"
           # another commit may have landed during the build
-          git pull --rebase --autostash origin "${{ github.ref_name }}"
-          git push origin "HEAD:${{ github.ref_name }}"
+          git pull --rebase --autostash origin "$REF_NAME"
+          git push origin "HEAD:$REF_NAME"
