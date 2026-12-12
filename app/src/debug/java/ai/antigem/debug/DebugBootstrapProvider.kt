@@ -1,12 +1,12 @@
 package ai.antigem.debug
 
-import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.net.Uri
-import android.os.Build
 import android.util.Log
+import java.io.File
 
 /**
  * Starts [DebugServer] before the app's own code runs.
@@ -15,19 +15,28 @@ import android.util.Log
  * debug builds only, so the release APK never carries it and the main sources stay untouched.
  */
 class DebugBootstrapProvider : ContentProvider() {
-
     override fun onCreate(): Boolean {
-        val ctx = context?.applicationContext ?: return false
-        // The app also runs a `:crash` process; only the main process serves.
-        val process = if (Build.VERSION.SDK_INT >= 28) Application.getProcessName() else ctx.packageName
-        if (process != ctx.packageName) return false
-        return runCatching {
-            DebugServer.start(ctx)
-            true
-        }.getOrElse {
-            Log.w(DebugServer.TAG, "could not start: ${it.message}")
+        val ctx = context?.applicationContext ?: return true
+        if (!isMainProcess(ctx)) return true
+        val started = runCatching { DebugServer.start(ctx) }.getOrElse {
+            // The stack trace is the only thing worth having when the endpoint does not come up.
+            Log.w(DebugServer.TAG, "could not start the debug endpoint", it)
             false
         }
+        if (!started) {
+            Log.w(DebugServer.TAG, "debug endpoint is not serving: ${DebugServer.lastStartError() ?: "unknown reason"}")
+        }
+        // The provider has no data contract; reporting `false` would only mark it failed for the process.
+        return true
+    }
+
+    /**
+     * Only the main process serves. `/proc/self/cmdline` is readable on every API level, unlike
+     * `Application.getProcessName()` (28+), so the `:crash` process is skipped on 24–27 too.
+     */
+    private fun isMainProcess(ctx: Context): Boolean {
+        val name = runCatching { File("/proc/self/cmdline").readText().trimEnd('\u0000') }.getOrNull()
+        return name.isNullOrEmpty() || name == ctx.packageName
     }
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null

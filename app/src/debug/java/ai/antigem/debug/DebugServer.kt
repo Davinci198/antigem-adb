@@ -1,17 +1,20 @@
 package ai.antigem.debug
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.File
-import java.io.InputStreamReader
+import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
 /**
@@ -24,9 +27,13 @@ import kotlin.concurrent.thread
  *
  * Scope and safety:
  * - compiled into **debug builds only** (`app/src/debug`), so the shipped `ai.antigem` never carries it;
- * - binds `127.0.0.1`, so nothing on the network can reach it;
- * - a random token per launch, printed once to logcat, required on every request;
- * - read-only except for three named actions.
+ * - binds `127.0.0.1`. Loopback is *not* an app boundary on Android — every app shares the network namespace — so
+ *   the token, not the address, is what keeps other apps out;
+ * - a random token per launch, announced once to logcat and re-announced at most once a minute, required on every
+ *   request. `X-Debug-Token` is the supported form; `?token=` is accepted for one-liners and is discouraged
+ *   (it lands in shell history);
+ * - read-only except the named actions in `/action`;
+ * - every request is bounded: line length, header count, body size and concurrent connections.
  *
  * Usage:
  * ```
@@ -36,104 +43,363 @@ import kotlin.concurrent.thread
  * ```
  */
 object DebugServer {
-
     const val TAG = "DebugServer"
 
     private const val PORT_FIRST = 9099
     private const val PORT_LAST = 9109
-    private const val MAX_FILE_BYTES = 256 * 1024
-    private const val MAX_LOG_LINES = 2000
+    private const val MAX_CONNECTIONS = 4
+    private const val MAX_TEXT_BYTES = 16 * 1024
+    private const val ANNOUNCE_INTERVAL_MS = 60_000L
 
-    private var started = false
-    private var token: String = ""
-    private var port = 0
+    /** How long an action waits for the app to settle before answering `completed:false`. */
+    private const val ACTION_TIMEOUT_MS = 15_000L
 
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var token: String = ""
+    @Volatile private var port: Int = 0
+    @Volatile private var started: Boolean = false
+    @Volatile private var lastAnnounce: Long = 0L
+    @Volatile private var lastStartError: String? = null
+
+    /**
+     * Set from a main-thread message posted in [start]. The provider that starts this server is created
+     * *before* `Application.onCreate` runs, so for the first second of the process the app is not ready
+     * to be restarted: `/action` waits for this instead of touching the server manager too early.
+     */
+    @Volatile private var appReady: Boolean = false
+
+    /** Binds and serves. Returns false when no port could be bound (the caller may log it). */
     @Synchronized
-    fun start(context: Context) {
-        if (started) return
-        token = ByteArray(12).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
-        val socket = bind() ?: run {
-            Log.w(TAG, "no free port in $PORT_FIRST..$PORT_LAST; not serving")
-            return
+    fun start(context: Context): Boolean {
+        if (started) return true
+        // Belt and braces: this source set is debug-only, but a copy into `main` must not ship a live
+        // token endpoint inside the release app.
+        val flags = context.applicationInfo.flags
+        if ((flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            lastStartError = "not a debuggable build"
+            Log.w(TAG, lastStartError!!)
+            return false
         }
-        port = socket.localPort
+        val bound = bind()
+        if (bound == null) {
+            val problem = "no free port in $PORT_FIRST..$PORT_LAST"
+            lastStartError = problem
+            Log.w(TAG, problem)
+            return false
+        }
+        token = newToken()
+        serverSocket = bound
+        port = bound.localPort
         started = true
-        Log.i(TAG, "serving on http://127.0.0.1:$port token=$token")
+        lastStartError = null
+        appReady = false
+        Handler(Looper.getMainLooper()).post { appReady = true }
+        announce(force = true)
         val app = context.applicationContext
+        val permits = Semaphore(MAX_CONNECTIONS)
         thread(name = "debug-server", isDaemon = true) {
             while (true) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                thread(name = "debug-server-conn", isDaemon = true) { serve(app, client) }
+                val client = try {
+                    bound.accept()
+                } catch (e: IOException) {
+                    if (bound.isClosed) break
+                    // A transient accept failure (EMFILE under load) must not end the endpoint for the process.
+                    Log.w(TAG, "accept failed: ${e.message}")
+                    continue
+                }
+                if (!permits.tryAcquire()) {
+                    runCatching { send(client.getOutputStream(), 503, errorBody("too many connections")) }
+                    runCatching { client.close() }
+                    continue
+                }
+                thread(name = "debug-server-conn", isDaemon = true) {
+                    try {
+                        serve(app, client)
+                    } catch (t: Throwable) {
+                        // An uncaught exception on any thread kills the process on Android: never let one escape.
+                        Log.w(TAG, "request failed", t)
+                    } finally {
+                        permits.release()
+                        runCatching { client.close() }
+                    }
+                }
+            }
+            // Only the loop that owns the live socket may clear the state: a `restart_debug` action
+            // closes this socket and starts a new one, and the old loop must not mark it stopped.
+            if (serverSocket === bound) {
+                started = false
+                serverSocket = null
             }
         }
+        return true
     }
+
+    /** Stops serving. The process keeps running; the next [start] binds again. */
+    @Synchronized
+    fun stop() {
+        started = false
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+    }
+
+    fun isRunning(): Boolean = started
+
+    fun currentPort(): Int = port
+
+    fun currentToken(): String = token
+
+    fun lastStartError(): String? = lastStartError
+
+    fun isAppReady(): Boolean = appReady
+
+    // ── request handling ─────────────────────────────────────────────────────────────────────────────
 
     private fun bind(): ServerSocket? {
         val loopback = InetAddress.getByName("127.0.0.1")
         for (candidate in PORT_FIRST..PORT_LAST) {
-            runCatching { return ServerSocket(candidate, 16, loopback) }
+            val socket = ServerSocket()
+            try {
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress(loopback, candidate), 32)
+                return socket
+            } catch (ignored: IOException) {
+                runCatching { socket.close() }
+            }
         }
-        return null
+        // Every fixed port is taken (another debug build, a stale forward): take an ephemeral one and
+        // announce it, rather than leaving the build without an endpoint.
+        return runCatching {
+            val ephemeral = ServerSocket()
+            ephemeral.reuseAddress = true
+            ephemeral.bind(InetSocketAddress(loopback, 0), 32)
+            ephemeral
+        }.getOrNull()
     }
-
-    // ── request handling ─────────────────────────────────────────────────────────────────────────────
 
     private fun serve(context: Context, client: Socket) {
         client.use { socket ->
             socket.soTimeout = 10_000
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return respond(socket.getOutputStream(), 400, json { put("error", "bad request line") })
-            val method = parts[0].uppercase()
+            announce(force = false)
+            val input = socket.getInputStream().buffered()
+            val out = socket.getOutputStream()
+
+            val requestLine = try {
+                DebugHttp.readLine(input)
+            } catch (e: IOException) {
+                send(out, 431, errorBody(e.message ?: "request line too long"))
+                return
+            } ?: return
+            val parts = requestLine.trim().split(WHITESPACE)
+            if (parts.size < 2) {
+                send(out, 400, errorBody("bad request line"))
+                return
+            }
+            val method = parts[0].uppercase(Locale.ROOT)
             val target = parts[1]
 
-            var length = 0
-            val headers = mutableMapOf<String, String>()
+            val headers = HashMap<String, String>()
+            var headerChars = 0
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = try {
+                    DebugHttp.readLine(input)
+                } catch (e: IOException) {
+                    send(out, 431, errorBody("headers too large"))
+                    return
+                } ?: break
                 if (line.isEmpty()) break
+                headerChars += line.length
+                if (headers.size >= DebugHttp.MAX_HEADERS || headerChars > DebugHttp.MAX_HEADER_CHARS) {
+                    send(out, 431, errorBody("headers too large"))
+                    return
+                }
                 val colon = line.indexOf(':')
-                if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                if (colon > 0) headers[line.substring(0, colon).trim().lowercase(Locale.ROOT)] = line.substring(colon + 1).trim()
             }
-            headers["content-length"]?.toIntOrNull()?.let { length = it }
-            val body = if (length in 1..MAX_FILE_BYTES) CharArray(length).also { reader.read(it) }.concatToString() else ""
 
             val path = target.substringBefore('?')
-            val query = target.substringAfter('?', "").split('&').filter { it.isNotBlank() }
-                .associate { it.substringBefore('=') to decode(it.substringAfter('=', "")) }
-
-            val supplied = headers["x-debug-token"] ?: query["token"].orEmpty()
-            if (!sameToken(supplied)) {
-                return respond(socket.getOutputStream(), 401, json { put("error", "missing or wrong X-Debug-Token") })
+            val query = parseQuery(target.substringAfter('?', ""))
+            // Auth before the body is read: an unauthenticated peer must not be able to make the app allocate.
+            // A present-but-empty header must not shadow a valid query token.
+            val supplied = headers["x-debug-token"]?.takeIf { it.isNotBlank() }
+                ?: query["token"].orEmpty()
+            if (!DebugHttp.sameToken(supplied, token)) {
+                send(out, 401, errorBody("missing or wrong X-Debug-Token"))
+                return
             }
 
-            val out = socket.getOutputStream()
-            when {
-                method == "GET" && path == "/status" -> respond(out, 200, status(context))
-                method == "GET" && path == "/prefs" -> respond(out, 200, prefs(context, redact = query["redact"] != "0"))
-                method == "GET" && path == "/files" -> respond(out, 200, files(context, query["path"].orEmpty(), query["max"]?.toIntOrNull()))
-                method == "GET" && path == "/log" -> respond(out, 200, log(context, query["lines"]?.toIntOrNull()))
-                method == "POST" && path == "/log" -> respond(out, 200, appendLog(context, query["text"].orEmpty().ifBlank { body }))
-                method == "POST" && path == "/action" -> respond(out, 200, action(context, query["name"].orEmpty()))
-                else -> respond(out, 404, json { put("error", "unknown path $path") })
+            val body = try {
+                readBody(input, headers)
+            } catch (e: HttpError) {
+                send(out, e.code, errorBody(e.message ?: "bad request"))
+                return
+            }
+
+            try {
+                route(context, method, path, query, body, out)
+            } catch (e: HttpError) {
+                send(out, e.code, errorBody(e.message ?: "bad request"))
+            } catch (t: Throwable) {
+                Log.w(TAG, "handler failed for $path", t)
+                send(out, 500, errorBody("${t.javaClass.simpleName}: ${t.message}"))
             }
         }
     }
 
-    private fun sameToken(supplied: String): Boolean {
-        if (supplied.isEmpty() || token.isEmpty() || supplied.length != token.length) return false
-        var diff = 0
-        for (i in supplied.indices) diff = diff or (supplied[i].code xor token[i].code)
-        return diff == 0
+    private val allowedMethods = mapOf(
+        "/status" to setOf("GET"),
+        "/prefs" to setOf("GET"),
+        "/files" to setOf("GET"),
+        "/log" to setOf("GET", "POST"),
+        "/threads" to setOf("GET"),
+        "/action" to setOf("POST"),
+    )
+
+    private fun route(
+        context: Context,
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        body: ByteArray,
+        out: OutputStream,
+    ) {
+        val allowed = allowedMethods[path]
+        if (allowed == null) {
+            send(out, 404, errorBody("unknown path $path; try /status, /prefs, /files, /log, /threads, /action"))
+            return
+        }
+        if (method !in allowed) {
+            send(out, 405, errorBody("$method not allowed on $path"), mapOf("Allow" to allowed.joinToString(", ")))
+            return
+        }
+        when (path) {
+            "/status" -> send(out, 200, DebugProbes.status(context, port))
+            "/prefs" -> send(out, 200, DebugProbes.prefs(context, redact = query["redact"] != "0"))
+            "/files" -> send(
+                out,
+                200,
+                DebugProbes.file(
+                    context,
+                    query["path"].orEmpty(),
+                    query["max"]?.toIntOrNull(),
+                    tail = query["tail"] == "1",
+                ),
+            )
+            "/log" -> if (method == "GET") {
+                send(out, 200, DebugProbes.log(context, query["lines"]?.toIntOrNull(), query["grep"]))
+            } else {
+                val text = query["text"].takeIf { !it.isNullOrBlank() } ?: String(body, Charsets.UTF_8)
+                when {
+                    text.isBlank() -> send(out, 400, errorBody("text is required (query ?text= or request body)"))
+                    text.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES ->
+                        send(out, 413, errorBody("text larger than $MAX_TEXT_BYTES bytes"))
+                    else -> send(out, 200, json { put("bytes", DebugProbes.appendLog(context, text)) })
+                }
+            }
+            "/threads" -> send(
+                out,
+                200,
+                DebugProbes.threads(query["name"], query["frames"]?.toIntOrNull() ?: 40),
+            )
+            "/action" -> send(out, 200, action(context, query["name"].orEmpty()))
+        }
     }
 
-    private fun respond(out: OutputStream, code: Int, body: JSONObject) {
-        val bytes = body.toString(2).toByteArray(Charsets.UTF_8)
+    /**
+     * The few things worth doing without a tap. Each answer says what was requested and, where the app
+     * does the work asynchronously, what the app reported afterwards — `restartServer`/`stopServer`
+     * only launch on the app's own scope, so `done:true` at call time would be a lie.
+     */
+    private fun action(context: Context, name: String): JSONObject {
+        val serverAction = name == "restart_server" || name == "stop_server"
+        if (serverAction && !appReady) {
+            throw HttpError(503, "the app is still starting; retry in a moment")
+        }
+        return when (name) {
+            "restart_server" -> {
+                val before = ai.antigem.data.local.LocalServerManager.status.value
+                ai.antigem.data.local.LocalServerManager.restartServer(context)
+                val settled = DebugProbes.awaitSettled(before, ACTION_TIMEOUT_MS) {
+                    it is ai.antigem.data.local.LocalServerStatus.Running ||
+                        it is ai.antigem.data.local.LocalServerStatus.Error
+                }
+                json {
+                    put("action", name)
+                    put("requested", true)
+                    put("completed", settled != null)
+                    put("server", DebugProbes.serverState())
+                    if (settled == null) put("note", "still starting after ${ACTION_TIMEOUT_MS}ms; poll /status")
+                }
+            }
+            "stop_server" -> {
+                val before = ai.antigem.data.local.LocalServerManager.status.value
+                ai.antigem.data.local.LocalServerManager.stopServer()
+                val settled = DebugProbes.awaitSettled(before, ACTION_TIMEOUT_MS) {
+                    it is ai.antigem.data.local.LocalServerStatus.Stopped ||
+                        it is ai.antigem.data.local.LocalServerStatus.Idle
+                }
+                json {
+                    put("action", name)
+                    put("requested", true)
+                    put("completed", settled != null)
+                    put("server", DebugProbes.serverState())
+                    if (settled == null) put("note", "still stopping after ${ACTION_TIMEOUT_MS}ms; poll /status")
+                }
+            }
+            "clear_log" -> json { put("action", name); put("bytes", DebugProbes.clearLog(context)) }
+            "rotate_token" -> {
+                token = newToken()
+                announce(force = true)
+                json { put("action", name); put("rotated", true) }
+            }
+            "restart_debug" -> {
+                stop()
+                val restarted = start(context)
+                json { put("action", name); put("running", restarted); put("port", port) }
+            }
+            else -> throw HttpError(404, "known actions: restart_server, stop_server, clear_log, rotate_token, restart_debug")
+        }
+    }
+
+    private fun readBody(input: InputStream, headers: Map<String, String>): ByteArray {
+        val encoding = headers["transfer-encoding"].orEmpty()
+        if (encoding.contains("chunked", ignoreCase = true)) {
+            throw HttpError(400, "chunked bodies are not supported; send Content-Length")
+        }
+        val length = headers["content-length"]?.trim()?.toIntOrNull() ?: 0
+        if (length < 0) throw HttpError(400, "negative Content-Length")
+        if (length == 0) return ByteArray(0)
+        if (length > DebugHttp.MAX_BODY_BYTES) throw HttpError(413, "body larger than ${DebugHttp.MAX_BODY_BYTES} bytes")
+        val buffer = ByteArray(length)
+        var off = 0
+        while (off < length) {
+            val read = input.read(buffer, off, length - off)
+            if (read < 0) break
+            off += read
+        }
+        return if (off == buffer.size) buffer else buffer.copyOf(off)
+    }
+
+    private fun parseQuery(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        val out = HashMap<String, String>()
+        for (pair in raw.split('&')) {
+            if (pair.isEmpty()) continue
+            val key = DebugHttp.percentDecode(pair.substringBefore('='))
+            val value = DebugHttp.percentDecode(pair.substringAfter('=', ""))
+            out[key] = value
+        }
+        return out
+    }
+
+    private fun send(out: OutputStream, code: Int, body: JSONObject, extra: Map<String, String> = emptyMap()) {
+        val bytes = body.toString().toByteArray(Charsets.UTF_8)
         val head = buildString {
-            append("HTTP/1.1 $code ${if (code == 200) "OK" else "Error"}\r\n")
+            append("HTTP/1.1 $code ${DebugHttp.reason(code)}\r\n")
+            append("Date: ${DebugHttp.httpDate()}\r\n")
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
+            append("Cache-Control: no-store\r\n")
+            for ((name, value) in extra) append("$name: $value\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(Charsets.UTF_8)
         runCatching {
@@ -143,160 +409,19 @@ object DebugServer {
         }
     }
 
-    // ── endpoints ────────────────────────────────────────────────────────────────────────────────────
-
-    /** What the app is, which process serves, what is listening, and whether the harness payload is there. */
-    private fun status(context: Context): JSONObject {
-        val info = context.packageManager.getPackageInfo(context.packageName, 0)
-        val rt = Runtime.getRuntime()
-        val dshProfile = File(context.filesDir, "ubuntu/root/.dsh/profiles/sdk/cordis.patch.yml")
-        return json {
-            put("package", context.packageName)
-            put("versionName", info.versionName.orEmpty())
-            put("versionCode", if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong())
-            put("pid", android.os.Process.myPid())
-            put("uid", android.os.Process.myUid())
-            put("debuggable", (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
-            put("memory", json {
-                put("heapUsedKb", (rt.totalMemory() - rt.freeMemory()) / 1024)
-                put("heapMaxKb", rt.maxMemory() / 1024)
-            })
-            put("filesDir", context.filesDir.absolutePath)
-            put("freeBytes", context.filesDir.usableSpace)
-            put("dsh", json {
-                put("profilePresent", dshProfile.isFile)
-                put("profileBytes", if (dshProfile.isFile) dshProfile.length() else 0)
-                put("profileModified", if (dshProfile.isFile) dshProfile.lastModified() else 0)
-            })
-            put("sharedPrefs", JSONArray().apply {
-                File(context.filesDir.parentFile, "shared_prefs").listFiles()
-                    ?.map { it.name }?.sorted()?.forEach { put(it) }
-            })
-            put("listeningPorts", JSONArray().apply { localPorts().forEach { put(it) } })
-        }
+    /** Prints the port and token, at most once a minute unless forced, so a lost log buffer costs a minute. */
+    private fun announce(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastAnnounce < ANNOUNCE_INTERVAL_MS) return
+        lastAnnounce = now
+        Log.i(TAG, "serving on http://127.0.0.1:$port token=$token")
     }
 
-    /** Every prefs file, with values for key-looking names redacted so a pasted report never carries a key. */
-    private fun prefs(context: Context, redact: Boolean): JSONObject {
-        val dir = File(context.filesDir.parentFile, "shared_prefs")
-        return json {
-            put("dir", dir.absolutePath)
-            put("files", JSONArray().apply {
-                dir.listFiles()?.sortedBy { it.name }?.forEach { file ->
-                    put(json {
-                        put("name", file.name)
-                        put("bytes", file.length())
-                        val text = runCatching { file.readText() }.getOrElse { "<unreadable: ${it.message}>" }
-                        put("xml", if (redact) redactPrefs(text) else text)
-                    })
-                }
-            })
-        }
+    private fun newToken(): String {
+        val bytes = ByteArray(12)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
-    private fun redactPrefs(xml: String): String =
-        Regex("<string name=\"([^\"]*(?:key|token|secret|password|passwd)[^\"]*)\">([^<]*)</string>", RegexOption.IGNORE_CASE)
-            .replace(xml) { m -> "<string name=\"${m.groupValues[1]}\">***redacted(${m.groupValues[2].length} chars)***</string>" }
-
-    /** A text file under the app's `filesDir`, so the harness profile and its logs are readable without run-as. */
-    private fun files(context: Context, relative: String, max: Int?): JSONObject {
-        if (relative.isBlank()) {
-            return json { put("error", "path is required, relative to ${context.filesDir.absolutePath}") }
-        }
-        val root = context.filesDir.canonicalFile
-        val target = File(root, relative).canonicalFile
-        if (target.path != root.path && !target.path.startsWith(root.path + File.separator)) {
-            return json { put("error", "outside filesDir") }
-        }
-        val limit = (max ?: MAX_FILE_BYTES).coerceIn(1, MAX_FILE_BYTES)
-        val text = if (target.isFile) {
-            runCatching {
-                target.inputStream().use { input ->
-                    val buffer = ByteArray(limit)
-                    val read = input.read(buffer)
-                    String(buffer, 0, maxOf(read, 0), Charsets.UTF_8)
-                }
-            }.getOrElse { "<unreadable: ${it.message}>" }
-        } else ""
-        return json {
-            put("path", relative)
-            put("exists", target.exists())
-            put("isFile", target.isFile)
-            put("bytes", if (target.isFile) target.length() else 0)
-            put("truncated", target.length() > limit)
-            put("text", text)
-        }
-    }
-
-    /** The tail of `filesDir/debug.log`: a place the app can append to without pulling in a logging framework. */
-    private fun log(context: Context, lines: Int?): JSONObject {
-        val file = File(context.filesDir, "debug.log")
-        return json {
-            put("file", file.absolutePath)
-            put("exists", file.isFile)
-            put("bytes", if (file.isFile) file.length() else 0)
-            if (file.isFile) {
-                val wanted = (lines ?: 200).coerceIn(1, MAX_LOG_LINES)
-                put("lines", JSONArray().apply {
-                    runCatching { file.readLines().takeLast(wanted) }.getOrElse { listOf("<unreadable: ${it.message}>") }
-                        .forEach { put(it) }
-                })
-            }
-        }
-    }
-
-    private fun appendLog(context: Context, text: String): JSONObject {
-        val file = File(context.filesDir, "debug.log")
-        return json {
-            if (text.isBlank()) {
-                put("error", "text is required")
-            } else {
-                runCatching {
-                    if (file.length() > 1024 * 1024) file.writeText("")   // a megabyte is plenty for one session
-                    file.appendText(text.trimEnd() + "\n")
-                }.onFailure { put("error", it.message.orEmpty()) }
-                put("bytes", file.length())
-            }
-        }
-    }
-
-    /** The few things worth doing without a tap: the bridge is the usual reason a build looks broken. */
-    private fun action(context: Context, name: String): JSONObject = json {
-        put("action", name)
-        when (name) {
-            "restart_server" -> {
-                ai.antigem.data.local.LocalServerManager.restartServer(context)
-                put("done", true)
-            }
-            "stop_server" -> {
-                ai.antigem.data.local.LocalServerManager.stopServer()
-                put("done", true)
-            }
-            "clear_log" -> {
-                File(context.filesDir, "debug.log").writeText("")
-                put("done", true)
-            }
-            else -> put("error", "known actions: restart_server, stop_server, clear_log")
-        }
-    }
-
-    // ── helpers ──────────────────────────────────────────────────────────────────────────────────────
-
-    private fun json(block: JSONObject.() -> Unit): JSONObject = JSONObject().apply(block)
-
-    /** Ports this process has open, from `/proc/net/tcp` (fields are hex; `0A` is LISTEN). */
-    private fun localPorts(): List<Int> {
-        val ports = sortedSetOf<Int>()
-        runCatching {
-            File("/proc/net/tcp").readLines().drop(1).forEach { line ->
-                val fields = line.trim().split(Regex("\\s+"))
-                if (fields.size < 4) return@forEach
-                if (fields[3] != "0A") return@forEach
-                ports += fields[1].substringAfter(':').toIntOrNull(16) ?: return@forEach
-            }
-        }
-        return ports.toList()
-    }
-
-    private fun decode(s: String): String = runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+    private fun errorBody(message: String): JSONObject = json { put("error", message) }
 }
