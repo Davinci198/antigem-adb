@@ -1,5 +1,7 @@
 package ai.antigem.ui.miniapps
 
+import ai.antigem.ui.components.launchGetContent
+import ai.antigem.ui.components.launchGetMultipleContents
 import android.app.ActivityManager
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
@@ -344,7 +346,8 @@ open class MiniAppActivity : SafeComponentActivity(), MiniAppHost {
     override suspend fun pickFiles(accept: String, multiple: Boolean): List<Uri> = suspendCancellableCoroutine { c ->
         pickCont?.resume(emptyList())
         pickCont = c
-        if (multiple) pickMany.launch(accept) else pickOne.launch(accept)
+        val started = if (multiple) pickMany.launchGetMultipleContents(this, accept) else pickOne.launchGetContent(this, accept)
+        if (!started) { pickCont = null; if (c.isActive) c.resume(emptyList()) }
     }
 
     private fun dialogTheme() = if (isDark) android.R.style.Theme_DeviceDefault_Dialog_Alert else android.R.style.Theme_DeviceDefault_Light_Dialog_Alert

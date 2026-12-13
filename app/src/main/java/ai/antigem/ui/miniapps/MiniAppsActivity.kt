@@ -1,5 +1,6 @@
 package ai.antigem.ui.miniapps
 
+import ai.antigem.ui.components.launchGetContent
 import android.os.Bundle
 import ai.antigem.SafeComponentActivity
 import androidx.activity.compose.setContent
@@ -85,7 +86,10 @@ class MiniAppsActivity : SafeComponentActivity() {
     internal var openKey by androidx.compose.runtime.mutableStateOf<String?>(null)
     private var pickCallback: ((android.net.Uri?) -> Unit)? = null
     private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> pickCallback?.invoke(uri); pickCallback = null }
-    internal fun pickFile(onPicked: (android.net.Uri?) -> Unit) { pickCallback = onPicked; picker.launch("*/*") }
+    internal fun pickFile(onPicked: (android.net.Uri?) -> Unit) {
+        pickCallback = onPicked
+        if (!picker.launchGetContent(this, "*/*")) { pickCallback = null; onPicked(null) }
+    }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)

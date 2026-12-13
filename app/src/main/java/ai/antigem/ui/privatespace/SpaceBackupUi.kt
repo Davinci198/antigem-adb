@@ -1,5 +1,6 @@
 package ai.antigem.ui.privatespace
 
+import ai.antigem.ui.components.launchOpenDocument
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -140,7 +141,7 @@ internal fun RestoreBackupFlow(adopt: Boolean, onDismiss: () -> Unit, onMessage:
     }
     LaunchedEffect(Unit) {
         PrivateSpace.beginExternalPick()
-        pick.launch(arrayOf("*/*"))
+        if (!pick.launchOpenDocument(context, "*/*")) onDismiss()
     }
 
     val f = file

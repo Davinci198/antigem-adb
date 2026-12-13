@@ -1,5 +1,6 @@
 package ai.antigem.ui.notes
 
+import ai.antigem.ui.components.launchOpenDocument
 import android.content.Context
 import android.net.Uri
 import android.text.format.DateUtils
@@ -189,7 +190,7 @@ fun NotesScreen(
                     onOpen = { openId = it.id },
                     onNew = { openNew(it) },
                     onExport = { exportFile.launch("antigem_notes_" + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) + ".json") },
-                    onImport = { importFile.launch(arrayOf("*/*")) }
+                    onImport = { importFile.launchOpenDocument(context, "*/*") }
                 )
             }
         }

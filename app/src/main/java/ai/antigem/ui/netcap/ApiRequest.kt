@@ -1,5 +1,6 @@
 package ai.antigem.ui.netcap
 
+import ai.antigem.ui.components.launchOpenDocument
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -454,10 +455,10 @@ private fun ApiBodyTab(d: ApiDraft) {
                 }
             }
             "urlencoded" -> ApiRowsEditor(d.form, L.netcap.api.addField)
-            "multipart" -> ApiRowsEditor(d.form, L.netcap.api.addField, files = true, onPickFile = { r -> pickFor = r; picker.launch(arrayOf("*/*")) })
+            "multipart" -> ApiRowsEditor(d.form, L.netcap.api.addField, files = true, onPickFile = { r -> pickFor = r; picker.launchOpenDocument(context, "*/*") })
             "file" -> Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Hint(L.netcap.api.fileBodyHint)
-                OutlinedButton(onClick = { pickFor = null; picker.launch(arrayOf("*/*")) }) {
+                OutlinedButton(onClick = { pickFor = null; picker.launchOpenDocument(context, "*/*") }) {
                     Icon(Icons.Outlined.AttachFile, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text(L.netcap.api.pickFile)
                 }
                 if (d.bodyFile.isNotEmpty()) {

@@ -2,6 +2,7 @@ package ai.antigem.ui.settings
 
 import ai.antigem.theme.pageWallpaper
 import ai.antigem.theme.chatPartBackground
+import ai.antigem.ui.components.launchOpenDocumentTree
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import ai.antigem.ui.components.bouncyVerticalScroll
@@ -6482,7 +6483,7 @@ private fun BackupsSubScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        TextButton(onClick = { envBackupDirPicker.launch(StoragePaths.initialUri(envBackupDir)) }) {
+                        TextButton(onClick = { envBackupDirPicker.launchOpenDocumentTree(context) }) {
                             Text(L.common.change, color = ClaudeTerracotta)
                         }
                     }

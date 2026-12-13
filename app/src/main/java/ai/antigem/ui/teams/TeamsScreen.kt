@@ -1,5 +1,6 @@
 package ai.antigem.ui.teams
 
+import ai.antigem.ui.components.launchOpenDocument
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.slideInHorizontally
@@ -191,7 +192,7 @@ private fun TeamsHome(
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = L.teams.screen.more) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text(L.teams.screen.routines) }, onClick = { menu = false; onRoutines() })
-                    DropdownMenuItem(text = { Text(L.teams.screen.importATeam) }, onClick = { menu = false; importer.launch(arrayOf("*/*")) })
+                    DropdownMenuItem(text = { Text(L.teams.screen.importATeam) }, onClick = { menu = false; importer.launchOpenDocument(context, "*/*") })
                     if (members.isNotEmpty()) DropdownMenuItem(text = { Text(L.teams.screen.exportEveryone) }, onClick = { menu = false; exportAll = true })
                     DropdownMenuItem(text = { Text(L.teams.screen.settings) }, onClick = { menu = false; onSettings() })
                     val company by TeamCore.company.collectAsState()

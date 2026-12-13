@@ -1,5 +1,6 @@
 package ai.antigem.ui.netcap
 
+import ai.antigem.ui.components.launchOpenDocument
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -264,7 +265,7 @@ internal fun ApiRunnerScreen(startId: String?) {
                         Text(L.netcap.api.stopOnFail, color = AppColors.onBackground, fontSize = 13.5.sp)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { picker.launch(arrayOf("text/*", "application/json", "*/*")) }) { Text(L.netcap.api.dataFile) }
+                        OutlinedButton(onClick = { picker.launchOpenDocument(context, "text/*", "application/json", "*/*") }) { Text(L.netcap.api.dataFile) }
                         Spacer(Modifier.width(8.dp))
                         Text(dataFile?.substringAfterLast('/') ?: L.netcap.api.noDataFile, color = AppColors.textSecondary, fontSize = 12.5.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -365,7 +366,7 @@ internal fun ApiImportScreen(into: String?) {
                 listOf("auto" to L.netcap.api.formatAuto, "postman" to "Postman", "postman_env" to L.netcap.api.formatPostmanEnv,
                     "openapi" to "OpenAPI", "curl" to "cURL", "har" to "HAR").forEach { (f, label) -> ToggleChip(label, format == f) { format = f } }
             }
-            OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }) {
+            OutlinedButton(onClick = { picker.launchOpenDocument(context, "*/*") }) {
                 Icon(Icons.Outlined.AttachFile, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text(L.netcap.api.pickFile)
             }
             file?.let { f ->

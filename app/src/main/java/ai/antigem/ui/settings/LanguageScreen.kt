@@ -1,6 +1,7 @@
 package ai.antigem.ui.settings
 
 import ai.antigem.data.clipboard.SafeClipboard
+import ai.antigem.ui.components.launchOpenDocument
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -363,7 +364,7 @@ fun LanguageScreen(onOpenTexts: (String) -> Unit) {
                         DropdownMenuItem(
                             text = { Text(L.settings.language.importFromFile) },
                             leadingIcon = { Icon(Icons.Outlined.FileOpen, null) },
-                            onClick = { importMenu = false; openLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream")) }
+                            onClick = { importMenu = false; openLauncher.launchOpenDocument(context, "application/json", "text/*", "application/octet-stream") }
                         )
                         DropdownMenuItem(
                             text = { Text(L.settings.language.importFromClipboard) },
