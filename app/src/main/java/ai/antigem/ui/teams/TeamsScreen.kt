@@ -180,6 +180,15 @@ private fun TeamsHome(
     if (exportAll) ExportDialog(emptyList(), L.teams.screen.everyone) { exportAll = false }
     val members by TeamCore.members.collectAsState()
     val version by TeamCore.version.collectAsState()
+    // A database the storage would not let us open was kept aside at launch (issue #299): say so once, instead of
+    // showing an empty Teams list as if nothing had ever been there.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        ai.antigem.data.db.SafeSqlite.takeRecoveryNotice()?.let {
+            ai.antigem.ui.components.AppToastHelper.showToast(
+                L.teams.screen.couldNotReadTheDatabaseKept(it), ai.antigem.ui.components.ChatToastType.ERROR
+            )
+        }
+    }
     var tab by rememberSaveable { mutableStateOf(0) }
     val pager = rememberPagerState(initialPage = tab) { 4 }
     LaunchedEffect(pager.currentPage) { tab = pager.currentPage }
