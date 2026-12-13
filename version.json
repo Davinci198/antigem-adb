@@ -26,11 +26,11 @@
   ],
   "is_critical": false,
   "beta": {
-    "version_code": 165,
-    "version_name": "2.0.9-beta.4",
+    "version_code": 167,
+    "version_name": "2.0.9-beta.6",
     "changelog": [
-      "Fixed model thinking and reasoning effort controls across Codex, Claude Code, DeepSeek Harness, and OpenCode, including custom provider reasoning effort levels in OpenCode",
-      "Added a configurable Response timeout setting under Providers for OpenCode, Claude Code, Codex, and DeepSeek Harness (with quick presets, custom duration, and per-provider overrides)"
+      "Fixed a crash on phones whose language is not written in Latin letters: the preview of a cloud server sent a translated HTTP reason phrase where Android only accepts plain ASCII, and the app closed on the first answer that was not 200",
+      "The same rule now covers mini apps that proxy another server, so a server answering with a non-ASCII status line can no longer crash them"
     ]
   }
 }
