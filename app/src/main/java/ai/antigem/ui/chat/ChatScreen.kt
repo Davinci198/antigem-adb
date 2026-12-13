@@ -2,6 +2,7 @@ package ai.antigem.ui.chat
 
 import ai.antigem.theme.themeWallpaper
 import ai.antigem.ui.components.ChatToast
+import ai.antigem.ui.components.DocumentPicker
 import ai.antigem.ui.components.ChatToastType
 import ai.antigem.ui.components.AppToastHelper
 import android.content.Intent
@@ -34,6 +35,7 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import ai.antigem.ui.components.label
+import ai.antigem.ui.components.launchGetMultipleContents
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -4528,9 +4530,10 @@ fun ChatScreen(
     // Attachment Selector Bottom Sheet
     if (showAttachmentSelector) {
         AttachmentSelectorBottomSheet(
-            onPickImage = { photoPickerLauncher.launch("image/*") },
+            // checked before they start: a phone with no gallery and no file picker shows a line, it does not crash (#298)
+            onPickImage = { DocumentPicker.launch(context, photoPickerLauncher, PickImagesContract(), "image/*") },
             onTakePhoto = onTakePhotoClick,
-            onPickFile = { filePickerLauncher.launch("*/*") },
+            onPickFile = { filePickerLauncher.launchGetMultipleContents(context, "*/*") },
             onPickFromFiles = { showAttachFromFiles = true },
             onDismiss = { showAttachmentSelector = false }
         )
