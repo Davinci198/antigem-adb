@@ -2,6 +2,7 @@ package ai.antigem.ui.settings
 
 import ai.antigem.data.clipboard.SafeClipboard
 import ai.antigem.ui.components.bouncyVerticalScroll
+import ai.antigem.ui.components.launchOpenDocument
 import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.ui.components.toggleRowSemantics
 import android.content.Context
@@ -912,7 +913,7 @@ internal fun ServersSubScreen(
                         textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.sp)
                     )
                     Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { keyPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp)) {
+                        OutlinedButton(onClick = { keyPicker.launchOpenDocument(context, "*/*") }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp)) {
                             Text(L.settings.serversSettings.chooseKeyFile, fontSize = 12.sp)
                         }
                         OutlinedButton(

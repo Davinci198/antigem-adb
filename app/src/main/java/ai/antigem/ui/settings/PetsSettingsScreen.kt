@@ -2,6 +2,7 @@ package ai.antigem.ui.settings
 
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.i18n.L
+import ai.antigem.ui.components.launchOpenDocument
 import ai.antigem.ui.settings.search.SearchableSetting
 import ai.antigem.ui.settings.search.searchableSetting
 import ai.antigem.ui.components.PetPreview
@@ -787,7 +788,7 @@ private fun PicturePetsSection(
         PackAction(
             emoji = "📦", title = L.pets.packs.importPack, sub = L.pets.packs.importSub, cardColor = cardColor, busy = busy,
             modifier = Modifier.searchableSetting(SettingsSection.PETS, L.pets.packs.importPack, hint = L.pets.packs.importSub, keywords = "zip picture codex").weight(1f)
-        ) { picker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
+        ) { picker.launchOpenDocument(context, "application/zip", "application/x-zip-compressed", "application/octet-stream") }
         PackAction(
             emoji = "✨", title = L.pets.packs.makeWithAi, sub = L.pets.packs.makeWithAiSub, cardColor = cardColor, busy = false,
             modifier = Modifier.searchableSetting(SettingsSection.PETS, L.pets.packs.makeWithAi, hint = L.pets.packs.makeWithAiSub, keywords = "create draw agent picture").weight(1f)

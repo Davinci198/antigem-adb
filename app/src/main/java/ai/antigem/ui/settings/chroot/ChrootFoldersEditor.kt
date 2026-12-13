@@ -6,6 +6,7 @@ import ai.antigem.data.local.chroot.ChrootBind
 import ai.antigem.data.local.chroot.ChrootManager
 import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
+import ai.antigem.ui.components.launchOpenDocumentTree
 import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.ui.components.toggleRowSemantics
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -132,7 +133,7 @@ internal fun ChrootFoldersEditor(user: String, binds: List<ChrootBind>, onChange
                 AssistChip(onClick = { choose("/storage/emulated/0/Documents") }, label = { Text(L.settings.chrootFoldersEditor.documents) })
                 AssistChip(onClick = { choose("/storage/emulated/0/DCIM") }, label = { Text(L.settings.chrootFoldersEditor.dcim) })
                 AssistChip(onClick = { choose("/storage/emulated/0/Pictures") }, label = { Text(L.settings.chrootFoldersEditor.pictures) })
-                AssistChip(onClick = { picker.launch(null) }, label = { Text(L.settings.chrootFoldersEditor.browse) },
+                AssistChip(onClick = { picker.launchOpenDocumentTree(context) }, label = { Text(L.settings.chrootFoldersEditor.browse) },
                     leadingIcon = { Icon(Icons.Outlined.FolderOpen, null, Modifier.size(16.dp)) })
             }
             // Android's own folders, at the same place inside Ubuntu (the system ones read-only)

@@ -16,6 +16,7 @@ import ai.antigem.data.local.chroot.ChrootSource
 import ai.antigem.data.local.chroot.UbuntuRelease
 import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
+import ai.antigem.ui.components.launchOpenDocument
 import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.ui.components.toggleRowSemantics
 import android.net.Uri
@@ -189,7 +190,7 @@ fun ChrootSetupScreen(
     }
 
     // restoring: the backup file is the first thing to pick
-    LaunchedEffect(Unit) { if (restore && fileUri == null) filePicker.launch(arrayOf("*/*")) }
+    LaunchedEffect(Unit) { if (restore && fileUri == null) filePicker.launchOpenDocument(context, "*/*") }
     LaunchedEffect(Unit) {
         if (!state.running && state.result == null && state.error == null) ChrootInstaller.reset()
         runCheck()
@@ -355,10 +356,10 @@ fun ChrootSetupScreen(
                             modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp))
                     }
                     ChrootRadioRow(L.settings.chrootSetup.aFileOnThisPhone, L.settings.chrootSetup.anAntigemBackupKeepsItsUser, source == SourceChoice.FILE) {
-                        if (fileUri == null) filePicker.launch(arrayOf("*/*")) else source = SourceChoice.FILE
+                        if (fileUri == null) filePicker.launchOpenDocument(context, "*/*") else source = SourceChoice.FILE
                     }
                     if (source == SourceChoice.FILE) {
-                        OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }, shape = RoundedCornerShape(10.dp)) {
+                        OutlinedButton(onClick = { filePicker.launchOpenDocument(context, "*/*") }, shape = RoundedCornerShape(10.dp)) {
                             Icon(Icons.Outlined.FolderOpen, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(if (fileUri == null) L.settings.chrootSetup.chooseAFile else fileName.ifBlank { L.settings.chrootSetup.chosen }, fontSize = 12.5.sp)

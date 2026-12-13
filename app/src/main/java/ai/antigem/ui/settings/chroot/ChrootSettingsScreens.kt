@@ -16,6 +16,7 @@ import ai.antigem.data.local.chroot.ChrootScripts
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
+import ai.antigem.ui.components.launchOpenDocumentTree
 import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.ui.components.toggleRowSemantics
 import androidx.compose.foundation.BorderStroke
@@ -571,7 +572,7 @@ fun ChrootManageScreen(
                 modifier = Modifier.searchableSetting(SettingsSection.UBUNTU_CHROOT, L.settings.chrootSettingsScreens.cleanImageToShare, keywords = "export rootfs prebuilt")
             )
                 ChrootNote(L.settings.chrootSettingsScreens.leavesOutTheHomeFoldersLogins(ai.antigem.data.local.chroot.ChrootInstaller.prebuiltAsset(), ai.antigem.data.local.chroot.ChrootInstaller.PREBUILT_TAG))
-                OutlinedButton(onClick = { imageLauncher.launch(null) }, enabled = task?.running != true, shape = RoundedCornerShape(10.dp),
+                OutlinedButton(onClick = { imageLauncher.launchOpenDocumentTree(context) }, enabled = task?.running != true, shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.padding(top = 6.dp)) { Text(L.settings.chrootSettingsScreens.exportACleanImage) }
             }
         }
