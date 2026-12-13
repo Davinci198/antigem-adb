@@ -84,7 +84,7 @@ object NetcapFeature {
         p.apply()
         _on.value = value
         if (!value) {
-            NetcapVpnService.stop(a)
+            NetcapVpnService.stop()
             NetcapManager.shutdown()
         }
         refresh(a)

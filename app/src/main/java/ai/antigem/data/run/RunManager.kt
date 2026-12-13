@@ -3,6 +3,7 @@ package ai.antigem.data.run
 import android.content.Context
 import android.util.Log
 import ai.antigem.data.local.LocalPtySession
+import ai.antigem.data.local.chroot.ChrootManager
 import ai.antigem.data.preferences.AuthPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -56,6 +60,7 @@ object RunManager {
 
     private val watchers = ConcurrentHashMap<String, Job>()
     private val stopRequested = ConcurrentHashMap.newKeySet<String>()
+    private val homeRuntimePreparation = Mutex()
 
     // A build keeps the CPU awake while it runs (the Run screen also keeps the screen on while it is in front)
     private var appContext: Context? = null
@@ -86,9 +91,25 @@ object RunManager {
     fun find(id: String): RunEntry? = _runs.value.find { it.id == id }
 
     fun start(context: Context, name: String, command: String, folder: String, origin: String = "panel"): RunEntry {
+        return start(context, name, command, folder, origin, preparedForChroot = null)
+    }
+
+    internal suspend fun startHomeScript(context: Context, name: String, command: String, folder: String): RunEntry {
+        val chroot = homeRuntimePreparation.withLock {
+            withContext(Dispatchers.IO) {
+                val active = ChrootManager.isActive(context)
+                LocalPtySession.prepareRuntime(context, termux = !active)
+                active
+            }
+        }
+        return start(context, name, command, folder, origin = "home", preparedForChroot = chroot)
+    }
+
+    private fun start(context: Context, name: String, command: String, folder: String, origin: String,
+                      preparedForChroot: Boolean?): RunEntry {
         appContext = context.applicationContext
         val id = UUID.randomUUID().toString()
-        val (session, tmux) = createSession(context.applicationContext, id, name, command, folder)
+        val (session, tmux) = createSession(context.applicationContext, id, name, command, folder, preparedForChroot)
         val entry = RunEntry(id = id, name = name, command = command, folder = folder, session = session, origin = origin, tmuxName = tmux)
         _runs.update { it + entry }
         watch(entry)
@@ -231,7 +252,8 @@ object RunManager {
 
     private fun quote(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
-    private fun createSession(context: Context, id: String, name: String, command: String, folder: String): Pair<LocalPtySession, String?> {
+    private fun createSession(context: Context, id: String, name: String, command: String, folder: String,
+                              preparedForChroot: Boolean? = null): Pair<LocalPtySession, String?> {
         val dir = folder.takeIf { it.isNotBlank() }
         val header = "printf '\\033[1;32m▶ %s\\033[0m\\n' ${quote(command)}"
         if (AuthPreferences.remoteShell) {
@@ -272,7 +294,8 @@ object RunManager {
             initialWorkingDir = dir,
             initialCommand = "$cd$header\n$command",
             execShellAfterCommand = false,
-            showExitNotice = false
+            showExitNotice = false,
+            preparedForChroot = preparedForChroot
         )
         return session to null
     }

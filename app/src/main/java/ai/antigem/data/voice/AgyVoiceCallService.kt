@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import ai.antigem.MainActivity
 import ai.antigem.R
 import kotlinx.coroutines.CoroutineScope
@@ -34,7 +35,6 @@ class AgyVoiceCallService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var lastStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -42,9 +42,9 @@ class AgyVoiceCallService : Service() {
         // Always first: a service started with startForegroundService() must call startForeground(), even when the
         // call already ended or failed meanwhile (Android ends the app otherwise). It stops itself below once the
         // call is over; nothing else may stop it before this ran.
-        ensureChannel()
         val started = runCatching {
-            val n = notification(AgyVoiceCall.state.value)
+            val initial = intent?.let { IntentCompat.getParcelableExtra(it, EXTRA_NOTIFICATION, Notification::class.java) }
+            val n = initial ?: notification(this, AgyVoiceCall.state.value)
             if (Build.VERSION.SDK_INT >= 30) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             else startForeground(NOTIF_ID, n)
         }
@@ -53,7 +53,6 @@ class AgyVoiceCallService : Service() {
             ACTION_MUTE -> AgyVoiceCall.toggleMute()
             ACTION_END -> AgyVoiceCall.end()
         }
-        lastStartId = startId
         if (started.isFailure) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -71,59 +70,16 @@ class AgyVoiceCallService : Service() {
                 .collect { (_, st) ->
                     if (!st.active || st.phase == AgyVoiceCall.Phase.FAILED) {
                         // only when no newer start came in (a new call right after this one keeps the service)
-                        stopSelf(lastStartId)
+                    stopSelf(startId)
                         return@collect
                     }
-                    runCatching { getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notification(st)) }
+                runCatching { getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notification(this@AgyVoiceCallService, st)) }
                 }
         }
         // the Voice call tile shows the call; the floating call window (Settings → Antigravity → Voice calls) follows it
         VoiceCallTileService.refresh(this)
         ai.antigem.ui.voice.AgyVoiceBubble.attach(this)
         return START_NOT_STICKY
-    }
-
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < 26) return
-        val nm = getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            nm.createNotificationChannel(NotificationChannel(CHANNEL, "Antigravity voice calls", NotificationManager.IMPORTANCE_LOW).apply {
-                description = L.voice.agyVoiceCallService.shownWhileYouAreOnA
-                setShowBadge(false)
-            })
-        }
-    }
-
-    private fun notification(st: AgyVoiceCall.State): Notification {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
-        fun action(a: String, code: Int) =
-            PendingIntent.getService(this, code, Intent(this, AgyVoiceCallService::class.java).setAction(a), flags)
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
-        val text = when (st.phase) {
-            AgyVoiceCall.Phase.CONNECTING -> L.voice.agyVoiceCallService.connecting
-            AgyVoiceCall.Phase.RECONNECTING -> L.voice.agyVoiceCallService.reconnecting
-            AgyVoiceCall.Phase.ENDING -> L.voice.agyVoiceCallService.ending
-            else -> when {
-                st.muted -> L.voice.agyVoiceCallService.muted
-                st.agentSpeaking -> L.voice.agyVoiceCallService.voiceIsSpeaking(st.voice)
-                else -> L.voice.agyVoiceCallService.listening
-            }
-        }
-        val b = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_jarvis_mic)
-            .setContentTitle(L.voice.agyVoiceCallService.titleVoiceCall(st.title.ifBlank { "Antigravity" }))
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setContentIntent(open)
-        if (st.connectedAt > 0) {
-            b.setUsesChronometer(true)
-            b.setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - st.connectedAt))
-        } else b.setShowWhen(false)
-        b.addAction(0, if (st.muted) L.common.unmute else L.common.mute, action(ACTION_MUTE, 1))
-        b.addAction(0, L.voice.agyVoiceCallService.end, action(ACTION_END, 2))
-        return b.build()
     }
 
     override fun onDestroy() {
@@ -137,8 +93,53 @@ class AgyVoiceCallService : Service() {
     companion object {
         private const val CHANNEL = "agy_voice_call"
         private const val NOTIF_ID = 7731
+        private const val EXTRA_NOTIFICATION = "notification"
         const val ACTION_MUTE = "ai.antigem.agyvoice.MUTE"
         const val ACTION_END = "ai.antigem.agyvoice.END"
+
+        private fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < 26) return
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(NotificationChannel(CHANNEL, "Antigravity voice calls", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = L.voice.agyVoiceCallService.shownWhileYouAreOnA
+                    setShowBadge(false)
+                })
+            }
+        }
+
+        private fun notification(context: Context, st: AgyVoiceCall.State): Notification {
+            ensureChannel(context)
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+            fun action(a: String, code: Int) =
+                PendingIntent.getService(context, code, Intent(context, AgyVoiceCallService::class.java).setAction(a), flags)
+            val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
+            val text = when (st.phase) {
+                AgyVoiceCall.Phase.CONNECTING -> L.voice.agyVoiceCallService.connecting
+                AgyVoiceCall.Phase.RECONNECTING -> L.voice.agyVoiceCallService.reconnecting
+                AgyVoiceCall.Phase.ENDING -> L.voice.agyVoiceCallService.ending
+                else -> when {
+                    st.muted -> L.voice.agyVoiceCallService.muted
+                    st.agentSpeaking -> L.voice.agyVoiceCallService.voiceIsSpeaking(st.voice)
+                    else -> L.voice.agyVoiceCallService.listening
+                }
+            }
+            val b = NotificationCompat.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_jarvis_mic)
+                .setContentTitle(L.voice.agyVoiceCallService.titleVoiceCall(st.title.ifBlank { "Antigravity" }))
+                .setContentText(text)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setContentIntent(open)
+            if (st.connectedAt > 0) {
+                b.setUsesChronometer(true)
+                b.setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - st.connectedAt))
+            } else b.setShowWhen(false)
+            b.addAction(0, if (st.muted) L.common.unmute else L.common.mute, action(ACTION_MUTE, 1))
+            b.addAction(0, L.voice.agyVoiceCallService.end, action(ACTION_END, 2))
+            return b.build()
+        }
 
         /**
          * Starts the call service (needs the microphone permission: a microphone foreground service cannot start
@@ -149,7 +150,9 @@ class AgyVoiceCallService : Service() {
             val granted = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             if (!granted) return
-            ContextCompat.startForegroundService(context, Intent(context, AgyVoiceCallService::class.java))
+            val initial = notification(context, AgyVoiceCall.state.value)
+            val intent = Intent(context, AgyVoiceCallService::class.java).putExtra(EXTRA_NOTIFICATION, initial)
+            ContextCompat.startForegroundService(context, intent)
         }
     }
 }

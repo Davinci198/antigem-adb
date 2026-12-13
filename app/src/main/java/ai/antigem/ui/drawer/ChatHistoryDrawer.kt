@@ -151,6 +151,18 @@ fun ChatHistoryDrawer(
     /** Starts a Jarvis text chat (the command center) with that agent, or Jarvis' own agent for null. */
     onNewJarvisChat: ((ai.antigem.domain.model.AgentKind?) -> Unit)? = null,
     enabledAgents: Set<ai.antigem.domain.model.AgentKind> = emptySet(),
+    /** Teams is ready and has members or chats: adds the Teams filter icon and shows Group/Team chats in the list. */
+    teamsEnabled: Boolean = false,
+    teamChats: List<ai.antigem.data.teams.TeamChat> = emptyList(),
+    selectedTeamChatId: String? = null,
+    teamChatSpeaking: Map<String, String> = emptyMap(),
+    teamChatUnread: Map<String, Int> = emptyMap(),
+    onSelectTeamChat: ((String) -> Unit)? = null,
+    onNewGroupChat: (() -> Unit)? = null,
+    onNewMemberChat: (() -> Unit)? = null,
+    onOpenTeamsHub: (() -> Unit)? = null,
+    onDeleteTeamChat: ((String) -> Unit)? = null,
+    onMuteTeamChat: ((String, Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -187,11 +199,33 @@ fun ChatHistoryDrawer(
         val base = if (enabledAgents.isNotEmpty()) enabledAgents else conversations.map { it.agent }.distinct().toSet()
         ai.antigem.domain.model.AgentKind.entries.filter { it in base }
     }
-    val showFilterBar = (visibleAgents.size + if (jarvisEnabled) 1 else 0) > 1
+    val showFilterBar = (visibleAgents.size + (if (jarvisEnabled) 1 else 0) + (if (teamsEnabled) 1 else 0)) > 1
     if (agentFilter != null && agentFilter !in visibleAgents) agentFilter = null
     var jarvisFilter by remember { mutableStateOf(false) }
     if (!jarvisEnabled && jarvisFilter) jarvisFilter = false
+    var teamsFilter by remember { mutableStateOf(false) }
+    if (!teamsEnabled && teamsFilter) teamsFilter = false
     val jarvisIds = remember(jarvisConversations) { jarvisConversations.map { it.id }.toSet() }
+    val teamsHasUnread = remember(teamChatUnread) { teamChatUnread.values.any { it > 0 } }
+    // Group & Team chats shown in "All" and "Teams" tabs (hidden in per-agent / Jarvis / archive views)
+    val visibleTeamChats = remember(teamChats, searchQuery, agentFilter, jarvisFilter, teamsFilter, showArchived, teamsEnabled, pinnedIds) {
+        if (!teamsEnabled || showArchived || jarvisFilter || agentFilter != null) emptyList()
+        else teamChats
+            .filter { it.kind != ai.antigem.data.teams.ChatKind.SIDE }
+            .filter { ch ->
+                searchQuery.isBlank() || ch.title.contains(searchQuery, ignoreCase = true) ||
+                    ch.memberIds.any { id -> ai.antigem.data.teams.TeamCore.member(id)?.name?.contains(searchQuery, ignoreCase = true) == true }
+            }
+            .sortedWith(compareByDescending<ai.antigem.data.teams.TeamChat> { teamChatPinKey(it.id) in pinnedIds }.thenByDescending { it.updatedAt })
+    }
+    val sideTeamChats = remember(teamChats, searchQuery, teamsFilter, showArchived, teamsEnabled) {
+        if (!teamsEnabled || !teamsFilter || showArchived) emptyList()
+        else teamChats
+            .filter { it.kind == ai.antigem.data.teams.ChatKind.SIDE }
+            .filter { ch -> searchQuery.isBlank() || ch.title.contains(searchQuery, ignoreCase = true) }
+            .sortedByDescending { it.updatedAt }
+    }
+    var teamChatToDelete by remember { mutableStateOf<ai.antigem.data.teams.TeamChat?>(null) }
     // archived chats, sub-agent chats included when a parent up the chain is archived (they move with it)
     val archivedIds = remember(conversations, jarvisConversations) {
         val byId = (conversations + jarvisConversations).associateBy { it.id }
@@ -208,10 +242,13 @@ fun ChatHistoryDrawer(
         }
         byId.values.filter(::isArchived).map { it.id }.toSet()
     }
-    val filtered = remember(conversations, jarvisConversations, searchQuery, agentFilter, jarvisFilter, showArchived, archivedIds) {
-        val byAgent = (if (jarvisFilter) jarvisConversations
-        else agentFilter?.let { a -> conversations.filter { it.agent == a } } ?: conversations)
-            .filter { (it.id in archivedIds) == showArchived }
+    val filtered = remember(conversations, jarvisConversations, searchQuery, agentFilter, jarvisFilter, teamsFilter, showArchived, archivedIds) {
+        val byAgent = (when {
+            jarvisFilter -> jarvisConversations
+            teamsFilter -> conversations.filter { ai.antigem.data.teams.TeamCore.memberOfListedChat(it.id) != null }
+            agentFilter != null -> conversations.filter { it.agent == agentFilter }
+            else -> conversations
+        }).filter { (it.id in archivedIds) == showArchived }
         if (searchQuery.isBlank()) byAgent
         else byAgent.filter {
             it.title.contains(searchQuery, ignoreCase = true) ||
@@ -266,8 +303,11 @@ fun ChatHistoryDrawer(
         }
     }
 
-    // not grouped by workspace: date sections (Pinned, Today, Yesterday, …); worked out again each time the sidebar opens
+    // not grouped by workspace: date sections (Pinned, Today, Yesterday, …) mixing normal chats & Group/Team chats
     val chatSections = remember(topLevelChats, pinnedIds, isOpen) { dateSections(topLevelChats, pinnedIds) }
+    val mergedDateSections = remember(topLevelChats, visibleTeamChats, pinnedIds, isOpen) {
+        mergedDateSections(topLevelChats, visibleTeamChats, pinnedIds)
+    }
 
     // grouped by workspace: pinned chats get their own "Pinned" group above the workspaces
     val grouped = remember(topLevelChats, pinnedIds) {
@@ -614,6 +654,23 @@ fun ChatHistoryDrawer(
     conversationToDelete?.let { target ->
         DeleteChatDialog(target, onDismiss = { conversationToDelete = null }, onDelete = onDeleteConversation)
     }
+    teamChatToDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { teamChatToDelete = null },
+            title = { Text(L.teams.teamChat.deleteThisChat, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = { Text(L.teams.teamChat.itsLinesAreDeletedTheMembers, fontSize = 13.5.sp) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = target.id
+                    teamChatToDelete = null
+                    onDeleteTeamChat?.invoke(id)
+                }) { Text(L.teams.teamChat.delete, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = { teamChatToDelete = null }) { Text(L.teams.teamChat.cancel) } },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(18.dp)
+        )
+    }
 
     // the theme's wallpaper in the sidebar too (TEST, see ThemeExtras): drawn behind a see-through sheet, cut to its
     // shape. The pages' shared picture (the left part of the same full-screen wallpaper), not one of its own.
@@ -842,7 +899,7 @@ fun ChatHistoryDrawer(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = L.drawer.chatHistoryDrawer.chatsFound(filtered.size),
+                        text = L.drawer.chatHistoryDrawer.chatsFound(filtered.size + visibleTeamChats.size),
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                     )
@@ -870,11 +927,21 @@ fun ChatHistoryDrawer(
                     jarvisSelected = jarvisFilter,
                     onSelectAgent = { agent ->
                         jarvisFilter = false
+                        teamsFilter = false
                         agentFilter = agent
                     },
                     onSelectJarvis = {
                         agentFilter = null
+                        teamsFilter = false
                         jarvisFilter = true
+                    },
+                    teamsEnabled = teamsEnabled,
+                    teamsSelected = teamsFilter,
+                    teamsHasUnread = teamsHasUnread,
+                    onSelectTeams = {
+                        agentFilter = null
+                        jarvisFilter = false
+                        teamsFilter = true
                     }
                 )
             }
@@ -918,18 +985,27 @@ fun ChatHistoryDrawer(
                 JarvisNewChatRow(agents = visibleAgents, onNew = onNewJarvisChat)
             }
 
+            // the Teams tab: start a new group chat, chat with a member, or open Teams Hub
+            if (teamsEnabled && teamsFilter && !showArchived && (onNewGroupChat != null || onNewMemberChat != null || onOpenTeamsHub != null)) {
+                TeamsDrawerQuickActions(
+                    onNewGroupChat = onNewGroupChat,
+                    onNewMemberChat = onNewMemberChat,
+                    onOpenTeamsHub = onOpenTeamsHub
+                )
+            }
+
             val isEngineConnecting = agyEnabled && (systemConnectionState.status == ai.antigem.data.remote.SystemStatus.STARTING ||
                     systemConnectionState.status == ai.antigem.data.remote.SystemStatus.ACQUIRING_CSRF ||
-                    (systemConnectionState.status == ai.antigem.data.remote.SystemStatus.OFFLINE && isInitialGracePeriod)) && conversations.isEmpty()
+                    (systemConnectionState.status == ai.antigem.data.remote.SystemStatus.OFFLINE && isInitialGracePeriod)) && conversations.isEmpty() && visibleTeamChats.isEmpty()
             val showSkeleton =
-                agyEnabled && (!hasReceivedInitialSync || isLoading) && conversations.isEmpty() && errorMessage.isNullOrBlank()
+                agyEnabled && (!hasReceivedInitialSync || isLoading) && conversations.isEmpty() && visibleTeamChats.isEmpty() && errorMessage.isNullOrBlank()
 
             Crossfade(
                 targetState = when {
                     isEngineConnecting -> "engine_warming"
                     showSkeleton -> "loading"
-                    !errorMessage.isNullOrBlank() && conversations.isEmpty() -> "error"
-                    filtered.isEmpty() -> "empty"
+                    !errorMessage.isNullOrBlank() && conversations.isEmpty() && visibleTeamChats.isEmpty() -> "error"
+                    filtered.isEmpty() && visibleTeamChats.isEmpty() && sideTeamChats.isEmpty() -> "empty"
                     else -> "content"
                 },
                 label = "drawerChatListFade",
@@ -990,6 +1066,7 @@ fun ChatHistoryDrawer(
                                 text = if (searchQuery.isNotBlank()) L.drawer.chatHistoryDrawer.noValueChatsFoundMatchingSearchquery(if (showArchived) "archived " else "", searchQuery)
                                     else if (showArchived) L.drawer.chatHistoryDrawer.noArchivedChatsArchiveAChat
                                     else if (jarvisFilter) L.drawer.chatHistoryDrawer.noJarvisChatsYetStartOne
+                                    else if (teamsFilter) L.teams.drawer.noTeamChatsYet
                                     else L.drawer.chatHistoryDrawer.noRecentChats,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                 modifier = Modifier.padding(horizontal = 24.dp),
@@ -1010,58 +1087,177 @@ fun ChatHistoryDrawer(
                             userScrollEnabled = chatListBounce.userScrollEnabled,
                             overscrollEffect = chatListBounce.overscrollEffect
                         ) {
-                            if (!groupByWorkspace) chatSections.forEachIndexed { sectionIndex, (section, sectionChats) ->
-                                item(key = "sec_${section.name}", contentType = "section") {
-                                    DateSectionHeader(section, first = sectionIndex == 0)
-                                }
-                                val visibleTree =
-                                    buildVisibleChatTree(sectionChats, subagentsByParent, expandedParentIds)
-                                items(visibleTree, key = { it.conv.id }) { item ->
-                                    val conv = item.conv
-                                    val isSelected = conv.id == currentConversationId
-                                    val activeInst = activeInstances.find { it.conversationId == conv.id }
-                                    val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent != ai.antigem.domain.model.AgentKind.AGY)
-                                    val isScheduledOrBackground =
-                                        systemConnectionState.isHubOnline && !isActivelyRunning && (conv.notFullyIdle || conv.hasActivity || activeInst != null)
-
-                                    ChatHistoryItemRow(
-                                        conv = conv,
-                                        isJarvis = conv.id in jarvisIds,
-                                        isSelected = isSelected,
-                                        activeInst = activeInst,
-                                        isActivelyRunning = isActivelyRunning,
-                                        isScheduledOrBackground = isScheduledOrBackground,
-                                        depth = item.depth,
-                                        displayName = if (item.depth > 0) conv.subagentRole?.takeIf { it.isNotBlank() }
-                                            ?: conv.title else conv.title,
-                                        subagents = item.subagents,
-                                        isSubagentsExpanded = item.isExpanded,
-                                        onToggleSubagents = if (item.subagents.isNotEmpty()) {
-                                            {
-                                                expandedParentIds =
-                                                    if (item.isExpanded) expandedParentIds - conv.id else expandedParentIds + conv.id
+                            if (!groupByWorkspace) {
+                                mergedDateSections.forEachIndexed { sectionIndex, (section, entries) ->
+                                    item(key = "sec_${section.name}", contentType = "section") {
+                                        DateSectionHeader(section, first = sectionIndex == 0)
+                                    }
+                                    entries.forEach { entry ->
+                                        when (entry) {
+                                            is DrawerDateEntry.TeamChatItem -> {
+                                                val ch = entry.chat
+                                                item(key = "tc_${ch.id}") {
+                                                    TeamChatDrawerRow(
+                                                        chat = ch,
+                                                        isSelected = ch.id == selectedTeamChatId,
+                                                        isSpeaking = ch.id in teamChatSpeaking,
+                                                        unread = teamChatUnread[ch.id] ?: 0,
+                                                        isPinned = teamChatPinKey(ch.id) in pinnedIds,
+                                                        onSelect = { onSelectTeamChat?.invoke(ch.id) },
+                                                        onTogglePin = {
+                                                            val k = teamChatPinKey(ch.id)
+                                                            ai.antigem.data.preferences.PinnedChats.setPinned(k, k !in pinnedIds)
+                                                        },
+                                                        onToggleMute = {
+                                                            val muted = ch.mutedUntil > System.currentTimeMillis()
+                                                            onMuteTeamChat?.invoke(ch.id, if (muted) 0L else Long.MAX_VALUE)
+                                                        },
+                                                        onOpenTeamsHub = onOpenTeamsHub,
+                                                        onRequestDelete = if (ch.kind != ai.antigem.data.teams.ChatKind.TEAM && onDeleteTeamChat != null) {
+                                                            { teamChatToDelete = ch }
+                                                        } else null
+                                                    )
+                                                }
                                             }
-                                        } else null,
-                                        onSelectConversation = {
-                                            Log.d(
-                                                "CHAT_OPEN_DEBUG",
-                                                "📂 [Drawer] User clicked conversation: id=${conv.id}, title='${conv.title}'"
-                                            )
-                                            onSelectConversation(conv.id)
-                                        },
-                                        onForkConversation = onForkConversation,
-                                        onRequestDelete = { conversationToDelete = it },
-                                        isPinned = item.depth == 0 && conv.id in pinnedIds,
-                                        onTogglePin = if (item.depth == 0) {
-                                            { ai.antigem.data.preferences.PinnedChats.setPinned(conv.id, conv.id !in pinnedIds) }
-                                        } else null,
-                                        claudeActions = claudeActions,
-                                        onTerminateInstance = { inst, title ->
-                                            instanceToTerminate = inst to title
+                                            is DrawerDateEntry.ConvItem -> {
+                                                val visibleTree = buildVisibleChatTree(listOf(entry.conv), subagentsByParent, expandedParentIds)
+                                                items(visibleTree, key = { it.conv.id }) { item ->
+                                                    val conv = item.conv
+                                                    val isSelected = selectedTeamChatId == null && conv.id == currentConversationId
+                                                    val activeInst = activeInstances.find { it.conversationId == conv.id }
+                                                    val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent != ai.antigem.domain.model.AgentKind.AGY)
+                                                    val isScheduledOrBackground =
+                                                        systemConnectionState.isHubOnline && !isActivelyRunning && (conv.notFullyIdle || conv.hasActivity || activeInst != null)
+
+                                                    ChatHistoryItemRow(
+                                                        conv = conv,
+                                                        isJarvis = conv.id in jarvisIds,
+                                                        isSelected = isSelected,
+                                                        activeInst = activeInst,
+                                                        isActivelyRunning = isActivelyRunning,
+                                                        isScheduledOrBackground = isScheduledOrBackground,
+                                                        depth = item.depth,
+                                                        displayName = if (item.depth > 0) conv.subagentRole?.takeIf { it.isNotBlank() }
+                                                            ?: conv.title else conv.title,
+                                                        subagents = item.subagents,
+                                                        isSubagentsExpanded = item.isExpanded,
+                                                        onToggleSubagents = if (item.subagents.isNotEmpty()) {
+                                                            {
+                                                                expandedParentIds =
+                                                                    if (item.isExpanded) expandedParentIds - conv.id else expandedParentIds + conv.id
+                                                            }
+                                                        } else null,
+                                                        onSelectConversation = {
+                                                            Log.d(
+                                                                "CHAT_OPEN_DEBUG",
+                                                                "📂 [Drawer] User clicked conversation: id=${conv.id}, title='${conv.title}'"
+                                                            )
+                                                            onSelectConversation(conv.id)
+                                                        },
+                                                        onForkConversation = onForkConversation,
+                                                        onRequestDelete = { conversationToDelete = it },
+                                                        isPinned = item.depth == 0 && conv.id in pinnedIds,
+                                                        onTogglePin = if (item.depth == 0) {
+                                                            { ai.antigem.data.preferences.PinnedChats.setPinned(conv.id, conv.id !in pinnedIds) }
+                                                        } else null,
+                                                        claudeActions = claudeActions,
+                                                        onTerminateInstance = { inst, title ->
+                                                            instanceToTerminate = inst to title
+                                                        }
+                                                    )
+                                                }
+                                            }
                                         }
-                                    )
+                                    }
+                                }
+                                if (sideTeamChats.isNotEmpty()) {
+                                    item(key = "sec_side_chats") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = L.teams.drawer.sideChats,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                letterSpacing = 0.3.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                                            )
+                                        }
+                                    }
+                                    items(sideTeamChats, key = { "tc_side_${it.id}" }) { ch ->
+                                        TeamChatDrawerRow(
+                                            chat = ch,
+                                            isSelected = ch.id == selectedTeamChatId,
+                                            isSpeaking = ch.id in teamChatSpeaking,
+                                            unread = 0,
+                                            isPinned = false,
+                                            onSelect = { onSelectTeamChat?.invoke(ch.id) },
+                                            onTogglePin = null,
+                                            onToggleMute = null,
+                                            onOpenTeamsHub = onOpenTeamsHub,
+                                            onRequestDelete = if (onDeleteTeamChat != null) { { teamChatToDelete = ch } } else null
+                                        )
+                                    }
                                 }
                             } else {
+                                if (visibleTeamChats.isNotEmpty()) {
+                                    item(key = "hdr_teams_ws") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            ai.antigem.ui.teams.TeamsEmblemIcon(15.dp, ai.antigem.ui.teams.TeamsAccent)
+                                            Spacer(modifier = Modifier.width(7.dp))
+                                            Text(
+                                                text = L.common.teams,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                                letterSpacing = 0.2.sp
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                            ) {
+                                                Text(
+                                                    text = "${visibleTeamChats.size}",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    items(visibleTeamChats, key = { "tc_ws_${it.id}" }) { ch ->
+                                        TeamChatDrawerRow(
+                                            chat = ch,
+                                            isSelected = ch.id == selectedTeamChatId,
+                                            isSpeaking = ch.id in teamChatSpeaking,
+                                            unread = teamChatUnread[ch.id] ?: 0,
+                                            isPinned = teamChatPinKey(ch.id) in pinnedIds,
+                                            onSelect = { onSelectTeamChat?.invoke(ch.id) },
+                                            onTogglePin = {
+                                                val k = teamChatPinKey(ch.id)
+                                                ai.antigem.data.preferences.PinnedChats.setPinned(k, k !in pinnedIds)
+                                            },
+                                            onToggleMute = {
+                                                val muted = ch.mutedUntil > System.currentTimeMillis()
+                                                onMuteTeamChat?.invoke(ch.id, if (muted) 0L else Long.MAX_VALUE)
+                                            },
+                                            onOpenTeamsHub = onOpenTeamsHub,
+                                            onRequestDelete = if (ch.kind != ai.antigem.data.teams.ChatKind.TEAM && onDeleteTeamChat != null) {
+                                                { teamChatToDelete = ch }
+                                            } else null
+                                        )
+                                    }
+                                }
                                 grouped.forEach { (groupName, chats) ->
                                     val isExpanded = expandedGroups.contains(groupName)
                                     val displayChats = if (isExpanded) chats else chats.take(5)
@@ -1137,7 +1333,7 @@ fun ChatHistoryDrawer(
                                         buildVisibleChatTree(displayChats, subagentsByParent, expandedParentIds)
                                     items(groupTree, key = { it.conv.id }) { item ->
                                         val conv = item.conv
-                                        val isSelected = conv.id == currentConversationId
+                                        val isSelected = selectedTeamChatId == null && conv.id == currentConversationId
                                         val activeInst = activeInstances.find { it.conversationId == conv.id }
                                         val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent != ai.antigem.domain.model.AgentKind.AGY)
                                         val isScheduledOrBackground =
@@ -2751,5 +2947,296 @@ private fun JarvisNewChatRow(
             )
         }
         Icon(Icons.Filled.Add, contentDescription = L.drawer.chatHistoryDrawer.newJarvisChat, tint = accent)
+    }
+}
+
+private fun teamChatPinKey(chatId: String) = "teamchat_$chatId"
+
+private sealed interface DrawerDateEntry {
+    val updatedAt: Long
+    val pinKey: String
+    data class ConvItem(val conv: Conversation) : DrawerDateEntry {
+        override val updatedAt get() = conv.updatedAt
+        override val pinKey get() = conv.id
+    }
+    data class TeamChatItem(val chat: ai.antigem.data.teams.TeamChat) : DrawerDateEntry {
+        override val updatedAt get() = chat.updatedAt
+        override val pinKey get() = teamChatPinKey(chat.id)
+    }
+}
+
+private fun mergedDateSections(
+    chats: List<Conversation>,
+    teamChats: List<ai.antigem.data.teams.TeamChat>,
+    pinnedIds: Set<String>
+): List<Pair<DateSection, List<DrawerDateEntry>>> {
+    val cal = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val today = cal.timeInMillis
+    cal.add(Calendar.DAY_OF_YEAR, -1)
+    val yesterday = cal.timeInMillis
+    cal.add(Calendar.DAY_OF_YEAR, -6)
+    val week = cal.timeInMillis
+    cal.add(Calendar.DAY_OF_YEAR, -23)
+    val month = cal.timeInMillis
+
+    val all = (chats.map { DrawerDateEntry.ConvItem(it) } + teamChats.map { DrawerDateEntry.TeamChatItem(it) })
+        .sortedWith(compareByDescending<DrawerDateEntry> { it.pinKey in pinnedIds }.thenByDescending { it.updatedAt })
+    val bySection = all.groupBy { e ->
+        val t = e.updatedAt
+        when {
+            e.pinKey in pinnedIds -> DateSection.PINNED
+            t >= today -> DateSection.TODAY
+            t >= yesterday -> DateSection.YESTERDAY
+            t >= week -> DateSection.WEEK
+            t >= month -> DateSection.MONTH
+            else -> DateSection.OLDER
+        }
+    }
+    return DateSection.entries.mapNotNull { section -> bySection[section]?.let { section to it } }
+}
+
+/**
+ * The Teams filter tab's quick actions header (mirrors [JarvisNewChatRow]):
+ * primary card to start a new Group Chat, plus compact pills for Member DM & Teams Hub.
+ */
+@Composable
+private fun TeamsDrawerQuickActions(
+    onNewGroupChat: (() -> Unit)?,
+    onNewMemberChat: (() -> Unit)?,
+    onOpenTeamsHub: (() -> Unit)?
+) {
+    val accent = ai.antigem.ui.teams.TeamsAccent
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        if (onNewGroupChat != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(accent.copy(alpha = 0.09f))
+                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                    .clickable(onClick = onNewGroupChat)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ai.antigem.ui.teams.TeamsEmblemIcon(26.dp, accent)
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = L.teams.drawer.newGroupChat,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = L.teams.drawer.chatWithMembersTogether,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        maxLines = 2
+                    )
+                }
+                Icon(Icons.Filled.Add, contentDescription = L.teams.drawer.newGroupChat, tint = accent)
+            }
+        }
+        if (onNewMemberChat != null || onOpenTeamsHub != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (onNewMemberChat != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onNewMemberChat)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(Icons.Outlined.AddComment, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = L.teams.drawer.memberDm,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                if (onOpenTeamsHub != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenTeamsHub)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            ai.antigem.ui.teams.TeamsEmblemIcon(14.dp, accent)
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = L.teams.drawer.openTeams,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A Group or Team chat row inside the normal sidebar list, matching [ChatHistoryItemRow] geometry. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun TeamChatDrawerRow(
+    chat: ai.antigem.data.teams.TeamChat,
+    isSelected: Boolean,
+    isSpeaking: Boolean,
+    unread: Int,
+    isPinned: Boolean,
+    onSelect: () -> Unit,
+    onTogglePin: (() -> Unit)?,
+    onToggleMute: (() -> Unit)?,
+    onOpenTeamsHub: (() -> Unit)?,
+    onRequestDelete: (() -> Unit)?
+) {
+    val faces = remember(chat.memberIds) { chat.memberIds.mapNotNull { ai.antigem.data.teams.TeamCore.member(it) }.take(3) }
+    val muted = chat.mutedUntil > System.currentTimeMillis()
+    var showMenu by remember { mutableStateOf(false) }
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val hasActions = onTogglePin != null || onToggleMute != null || onRequestDelete != null || onOpenTeamsHub != null
+
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (isSelected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
+                .combinedClickable(
+                    onClick = onSelect,
+                    onLongClick = if (hasActions) {
+                        {
+                            haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                            showMenu = true
+                        }
+                    } else null
+                )
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                ai.antigem.ui.teams.StackedMemberFaces(faces = faces, size = 21.dp)
+                if (isSpeaking) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .align(Alignment.TopEnd)
+                            .offset(x = 2.dp, y = (-2).dp)
+                            .background(ai.antigem.theme.AppColors.success, CircleShape)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = chat.title,
+                fontSize = 13.5.sp,
+                fontWeight = if (isSelected || unread > 0) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            if (chat.kind != ai.antigem.data.teams.ChatKind.SIDE) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = ai.antigem.ui.teams.TeamsAccent.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = if (chat.kind == ai.antigem.data.teams.ChatKind.TEAM) L.teams.drawer.teamLabel else L.teams.drawer.groupLabel,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ai.antigem.ui.teams.TeamsAccent,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            if (unread > 0) {
+                Spacer(modifier = Modifier.width(5.dp))
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(ai.antigem.ui.teams.TeamsAccent)
+                )
+            } else if (chat.updatedAt > 0L) {
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = formatRelativeTime(chat.updatedAt),
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = showMenu,
+            onDismissRequest = { showMenu = false },
+            shape = RoundedCornerShape(12.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            if (onTogglePin != null) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Outlined.PushPin, null, modifier = Modifier.size(18.dp)) },
+                    text = { Text(if (isPinned) L.drawer.chatHistoryDrawer.unpin else L.drawer.chatHistoryDrawer.pinToTop) },
+                    onClick = { showMenu = false; onTogglePin() }
+                )
+            }
+            if (onToggleMute != null) {
+                DropdownMenuItem(
+                    text = { Text(if (muted) L.teams.teamChat.unmute else L.teams.teamChat.muteUntilIUnmute) },
+                    onClick = { showMenu = false; onToggleMute() }
+                )
+            }
+            if (onOpenTeamsHub != null) {
+                DropdownMenuItem(
+                    leadingIcon = { ai.antigem.ui.teams.TeamsEmblemIcon(18.dp, ai.antigem.ui.teams.TeamsAccent) },
+                    text = { Text(L.teams.drawer.openTeams) },
+                    onClick = { showMenu = false; onOpenTeamsHub() }
+                )
+            }
+            if (onRequestDelete != null) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp)) },
+                    text = { Text(L.teams.teamChat.deleteChat, color = MaterialTheme.colorScheme.error) },
+                    onClick = { showMenu = false; onRequestDelete() }
+                )
+            }
+        }
     }
 }

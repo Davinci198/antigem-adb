@@ -66,6 +66,7 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session
+	mcpMu    sync.Mutex // serializes edits of Claude's MCP config files
 
 	infoMu     sync.Mutex
 	infoCache  map[string]cachedValue // `initialize` by the folder it ran in (its project's skills and commands)

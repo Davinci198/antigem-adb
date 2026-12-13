@@ -1,7 +1,7 @@
 package ai.antigem.ui.privatespace
 
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -44,11 +44,11 @@ internal fun ExportBackupFlow(onDismiss: () -> Unit, onMessage: (String) -> Unit
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    val createFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
+    val createFile = rememberFilePickerLauncher(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
         PrivateSpace.endExternalPick()
         if (uri == null) {
             busy = false
-            return@rememberLauncherForActivityResult
+            return@rememberFilePickerLauncher
         }
         scope.launch {
             val chars = password.toCharArray()
@@ -123,11 +123,11 @@ internal fun RestoreBackupFlow(adopt: Boolean, onDismiss: () -> Unit, onMessage:
     var confirmReplace by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    val pick = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         PrivateSpace.endExternalPick()
         if (uri == null) {
             onDismiss()
-            return@rememberLauncherForActivityResult
+            return@rememberFilePickerLauncher
         }
         scope.launch {
             val f = try {

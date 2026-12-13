@@ -446,7 +446,7 @@ object LocalServerManager {
 
         // If a persistent terminal session is already alive, reuse it and execute command inside it
         if (existingSession != null && !existingSession.isExited.value) {
-            Log.d(TAG, "[ServerManager] Reusing active persistent terminal session to launch: $command")
+            Log.d(TAG, "[ServerManager] Reusing the active terminal session to launch the IDE bridge")
             existingSession.write("\u0003")
             delay(150)
             existingSession.write("cd \$HOME && $command\n")
@@ -456,7 +456,7 @@ object LocalServerManager {
 
         Log.d(
             TAG,
-            "[ServerManager] Spawning dedicated persistent terminal session for server runner with initialCommand: $command"
+            "[ServerManager] Launching the IDE bridge in a dedicated terminal session"
         )
 
         val session = withContext(Dispatchers.Main) {

@@ -93,18 +93,23 @@ fun AgentPicker(
     agents: Collection<AgentKind> = AgentKind.entries,
     statusColors: Map<AgentKind, Color> = emptyMap(),
     statusLabels: Map<AgentKind, String> = emptyMap(),
-    onNewJarvisChat: (() -> Unit)? = null
+    onNewJarvisChat: (() -> Unit)? = null,
+    teamsSelected: Boolean = false,
+    onOpenTeams: (() -> Unit)? = null
 ) {
-    if (agents.size < 2 && onNewJarvisChat == null) return
+    if (agents.size < 2 && onNewJarvisChat == null && onOpenTeams == null) return
+    val visibleAgents = AgentKind.entries.filter { it in agents }
+    val itemCount = visibleAgents.size + (if (onNewJarvisChat != null) 1 else 0) + (if (onOpenTeams != null) 1 else 0)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .bouncyHorizontalScroll(rememberScrollState())
+            .padding(horizontal = 2.dp)
             .selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(if (itemCount >= 6) 2.dp else 6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.Top
     ) {
-        AgentKind.entries.filter { it in agents }.forEach { agent ->
+        visibleAgents.forEach { agent ->
             AgentBadge(
                 agent = agent,
                 isSelected = agent == selected,
@@ -123,6 +128,22 @@ fun AgentPicker(
                     .semantics { contentDescription = description }
             ) {
                 JarvisBotIcon(28.dp)
+            }
+        }
+        if (onOpenTeams != null) {
+            val teamsAccent = ai.antigem.ui.teams.TeamsAccent
+            val teamsBg = teamsAccent.copy(alpha = if (teamsSelected) 0.22f else 0.14f)
+                .compositeOver(MaterialTheme.colorScheme.surface)
+            val description = L.common.teams
+            ChatPickerBadge(
+                label = L.common.teams,
+                background = teamsBg,
+                selectionColor = teamsAccent.takeIf { teamsSelected },
+                modifier = Modifier
+                    .clickable(role = Role.Button, onClick = onOpenTeams)
+                    .semantics { contentDescription = description }
+            ) {
+                ai.antigem.ui.teams.TeamsEmblemIcon(26.dp, teamsAccent)
             }
         }
     }

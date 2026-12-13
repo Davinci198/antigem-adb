@@ -30,12 +30,17 @@ object TaskTurns {
         if (letters.any { it.kind == "review" } && t.reviewer == m.id) reviewTurn(m, t) else ownerTurn(m, t, letters)
     }
 
-    private suspend fun sessionFor(m: Member, t: TeamTask, work: Boolean): Pair<TeamSession, ai.antigem.data.teams.engine.EngineSession>? {
+    private suspend fun sessionFor(m: Member, t: TeamTask, work: Boolean): Triple<TeamSession, ai.antigem.data.teams.engine.EngineSession, Boolean>? {
         val h = TeamTurns.healthy(m)
         if (!h.ok) return null
-        val existing = c.db.sessions(m.id).firstOrNull { it.taskId == t.id && it.place == Place.TASK && !it.archived }
+        val activeSessions = c.db.sessions(m.id).filter { it.taskId == t.id && it.place == Place.TASK && !it.archived }
+        activeSessions.filter { it.agent != m.agentKind }.forEach { stale ->
+            c.live.remove(stale.id)?.let { runCatching { it.release() } }
+            c.db.putSession(stale.copy(archived = true))
+        }
+        val existing = activeSessions.firstOrNull { it.agent == m.agentKind }
         val sid = existing?.id ?: ("s_" + UUID.randomUUID().toString().replace("-", "").take(12))
-        val setup = c.setupFor(m, sid, h, work = work).let { s -> if (t.team != null) s else s }
+        val setup = c.setupFor(m, sid, h, work = work)
         val folder = c.teams.value.firstOrNull { it.id == t.team }?.folder
         val setup2 = if (setup.folder == null && folder != null) setup.copy(folder = folder) else setup
         return if (existing == null) {
@@ -46,11 +51,12 @@ object TaskTurns {
             c.db.putSession(row)
             c.refreshHidden()
             c.live[sid] = s
-            row to s
+            Triple(row, s, true)
         } else {
-            val s = c.live[sid] ?: c.engine.attach(m.agentKind, existing.nativeChatId, setup2)
+            val s = c.live[sid]?.takeIf { it.agent == m.agentKind } ?: c.engine.attach(m.agentKind, existing.nativeChatId, setup2)
+            c.engine.sync(s, setup2, existing.setupHash)
             c.live[sid] = s
-            existing to s
+            Triple(existing, s, false)
         }
     }
 
@@ -61,24 +67,32 @@ object TaskTurns {
             TaskEngine.failed(t, "this request used its ${TaskEngine.MAX_TURNS_PER_ROOT} member turns")
             return
         }
-        val pair = sessionFor(m, t, work = true) ?: run {
+        val triple = sessionFor(m, t, work = true) ?: run {
             TaskEngine.update(t.copy(note = "${m.name} can't work right now"))
             return
         }
-        val (row, session) = pair
+        val (row, session, freshSession) = triple
         t = t.copy(status = TaskStatus.DOING, sessionId = row.id, attempts = t.attempts + 1, startedAt = t.startedAt ?: System.currentTimeMillis(),
             note = "${m.name} is working on it")
         TaskEngine.update(t)
         val first = t.attempts == 1
+        val needsBrief = first || freshSession
         val notes = buildString {
             if ((c.engine.personaInMessage(m.agentKind) && row.setupHash.isBlank()) || row.setupHash.isBlank()) {
                 appendLine("Your identity and rules (keep them for this whole chat):")
                 appendLine(c.setupFor(m, row.id, TeamTurns.healthy(m), work = true).persona)
                 appendLine()
             }
-            if (first) appendLine(briefCard(t)) else appendLine("Task #${t.num} \"${t.title}\" continues.")
+            if (needsBrief) {
+                appendLine(briefCard(t))
+                if (!first) {
+                    appendLine("You are continuing this task in a fresh session (check what is already done before redoing work).")
+                    if (t.evidence.isNotBlank()) appendLine("Work seen so far: ${t.evidence}")
+                    if (t.qa.isNotBlank()) { appendLine("Questions and answers so far:"); appendLine(t.qa) }
+                }
+            } else appendLine("Task #${t.num} \"${t.title}\" continues.")
             val needed = t.needs.mapNotNull { c.db.task(it) }
-            if (first && needed.isNotEmpty()) {
+            if (needsBrief && needed.isNotEmpty()) {
                 appendLine()
                 appendLine("Results of the tasks this one needed:")
                 appendLine(TaskEngine.reportOf(needed))
@@ -103,8 +117,10 @@ object TaskTurns {
         c.afterTurn(m.id, out.status == "done" && out.text.isNotBlank(), out.error)
         c.countTurn(m.id, userWork = c.db.task(t.rootId)?.requester == "user")
         val evidence = evidenceOf(msgs)
-        c.db.putSession(row.copy(setupHash = c.setupFor(m, row.id, TeamTurns.healthy(m), work = true).key, lastTurnAt = out.endedAt,
+        val finalNativeId = session.currentNativeId
+        c.db.putSession(row.copy(nativeChatId = finalNativeId, setupHash = c.setupFor(m, row.id, TeamTurns.healthy(m), work = true).key, lastTurnAt = out.endedAt,
             lastLifeSeq = c.db.lastLifeSeq(m.id), contextTokens = if (msgs.isNotEmpty()) FreshChats.estimateTokens(msgs) else row.contextTokens))
+        if (finalNativeId != row.nativeChatId) c.refreshHidden()
         t = c.db.task(t.id) ?: return
         if (evidence.isNotBlank()) t = t.copy(evidence = evidence)
         c.db.putTask(t)
@@ -130,7 +146,7 @@ object TaskTurns {
 
     private suspend fun reviewTurn(m: Member, t: TeamTask) {
         if (t.status != TaskStatus.REVIEW) return
-        val (row, session) = sessionFor(m, t, work = false) ?: return
+        val (row, session, _) = sessionFor(m, t, work = false) ?: return
         val notes = buildString {
             if (row.setupHash.isBlank()) {
                 appendLine("Your identity and rules (keep them for this whole chat):")
@@ -161,7 +177,9 @@ object TaskTurns {
             c.turnState[row.id] = System.currentTimeMillis()
             c.setWorking(m.id, null)
         }
-        c.db.putSession(row.copy(setupHash = c.setupFor(m, row.id, TeamTurns.healthy(m)).key, lastTurnAt = out.endedAt, lastLifeSeq = c.db.lastLifeSeq(m.id)))
+        val finalNativeId = session.currentNativeId
+        c.db.putSession(row.copy(nativeChatId = finalNativeId, setupHash = c.setupFor(m, row.id, TeamTurns.healthy(m)).key, lastTurnAt = out.endedAt, lastLifeSeq = c.db.lastLifeSeq(m.id)))
+        if (finalNativeId != row.nativeChatId) c.refreshHidden()
         val verdict = out.text.removePrefix("[${m.name}]").trim()
         c.db.addLife(m.id, "review of #${t.num}", "you answered: \"${verdict.take(200)}\"", sessionId = row.id)
         if (out.status == "done" && verdict.isNotBlank()) TaskEngine.reviewVerdict(c.db.task(t.id) ?: return, m.id, verdict)

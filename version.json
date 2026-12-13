@@ -26,11 +26,18 @@
   ],
   "is_critical": false,
   "beta": {
-    "version_code": 165,
-    "version_name": "2.0.9-beta.4",
+    "version_code": 167,
+    "version_name": "2.0.9-beta.6",
     "changelog": [
-      "Fixed model thinking and reasoning effort controls across Codex, Claude Code, DeepSeek Harness, and OpenCode, including custom provider reasoning effort levels in OpenCode",
-      "Added a configurable Response timeout setting under Providers for OpenCode, Claude Code, Codex, and DeepSeek Harness (with quick presets, custom duration, and per-provider overrides)"
+      "Redesigned group and team chats. They now appear alongside other conversations in the sidebar, and the sidebar and New Chat offer shortcuts to start a group, message a member, or open Teams Hub",
+      "Changing a team member's model or provider now takes effect on their next reply in an existing chat. Teams overflow menus now open next to their buttons",
+      "Added a draggable button that opens the live Virtual screen preview while the display is running. Minimize the preview to return to the button",
+      "The floating pet now comes back after Android closes AntiGem or you swipe the app out of Recents. With Always enabled, it also returns after a reboot. Choosing Exit hides it until you reopen AntiGem",
+      "Fixed a startup crash and an issue that prevented agents from starting when you opened AntiGem through a floating chat",
+      "Codex and Claude Code now show when a custom API is configured. If your selected model requires sign-in, New Chat offers configured API models and keeps your draft. Codex also shows when you're using an OpenAI API key and offers Switch to ChatGPT in Account & CLI",
+      "OpenCode now loads its models automatically, including when you use another agent by default. Model and provider switches take effect before the next message, including after a rate-limit error",
+      "You can open the model picker and check usage during a reply, then switch models once the reply finishes or you stop it. Fixed idle chats showing a reply in progress after switching conversations in OpenCode, Codex, or DeepSeek Harness",
+      "The token usage pill now has a borderless look and softer colors for input, output, cache hits, cost, and model name"
     ]
   }
 }

@@ -10,16 +10,18 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import ai.antigem.MainActivity
 import ai.antigem.R
+import ai.antigem.data.netcap.NetcapCaptureRequests.Request
 import ai.antigem.i18n.L
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +31,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -43,42 +48,96 @@ class NetcapVpnService : VpnService() {
     private var apps: List<String> = emptyList()
     private var statsJob: Job? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    /** This capture is root mode (no tunnel). */
-    private var rootMode = false
+    private var activeCapture: Request? = null
+    @Volatile private var vpnCapture: Request? = null
+    private var lastStartId = 0
+    private var stopJob: Job? = null
+    private var destroyed = false
     /** Root capture rules are in place (they must be removed when the capture ends). */
     private var rootActive = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        val id = intent?.getStringExtra(EXTRA_CAPTURE_ID)
         when (intent?.action) {
-            ACTION_STOP -> {
-                shutdown()
-                return START_NOT_STICKY
-            }
-            ACTION_PAUSE -> {
-                // the notification's Pause / Resume: the engine keeps the tunnel and passes traffic without recording
-                scope.launch {
-                    runCatching {
-                        val paused = runCatching { NetcapApi.get("/v1/status").optJSONObject("capture")?.optBoolean("paused") }.getOrNull()
-                            ?: NetStore.state.value.capture.paused
-                        NetStore.pauseCapture(!paused)
-                    }
-                }
-                return START_NOT_STICKY
-            }
             ACTION_START -> {
                 val list = intent.getStringArrayListExtra(EXTRA_APPS).orEmpty()
                 val root = intent.getBooleanExtra(EXTRA_ROOT, false)
-                rootMode = root
-                startForeground(NOTIF_ID, notification(list, 0))
-                scope.launch { begin(list, root) }
+                val initial = IntentCompat.getParcelableExtra(intent, EXTRA_NOTIFICATION, Notification::class.java)
+                    ?: notification(this, list, 0, root, id)
+                // Even a cancelled request must acknowledge an accepted foreground start.
+                try {
+                    startForeground(NOTIF_ID, initial)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "capture service could not go foreground", e)
+                    captureRequests.current?.takeIf { it.id == id }?.let { cancelCapture(it, e) }
+                    if (captureRequests.current == null) stopWhenClean()
+                    return START_NOT_STICKY
+                }
+                val request = captureRequests.attach(id, ::stopWhenClean)
+                if (request != null) {
+                    activeCapture = request
+                    statsJob?.cancel()
+                    captureScope.launch { begin(request, list, root) }
+                }
             }
+            ACTION_STOP -> activeCapture?.takeIf { id == null || it.id == id }?.let { cancelCapture(it) }
+            ACTION_PAUSE -> activeCapture?.takeIf { id == null || it.id == id }?.let { pauseCapture(it) }
         }
+        // An ordinary control intent may have created the service while idle or advanced the Android start ID.
+        if (captureRequests.current == null) stopWhenClean()
         return START_NOT_STICKY
     }
 
-    private suspend fun begin(list: List<String>, root: Boolean) {
+    private fun pauseCapture(request: Request) {
+        if (captureRequests.current !== request) return
+        scope.launch {
+            runCatching {
+                val paused = runCatching { NetcapApi.get("/v1/status").optJSONObject("capture")?.optBoolean("paused") }.getOrNull()
+                    ?: NetStore.state.value.capture.paused
+                if (captureRequests.current === request) NetStore.pauseCapture(!paused)
+            }
+        }
+    }
+
+    private suspend fun begin(request: Request, list: List<String>, root: Boolean) = captureOperations.withLock {
+        if (captureRequests.current !== request) return@withLock
+        resourceOwner?.takeIf { it !== this }?.releaseCapture()
+        if (captureRequests.current !== request) return@withLock
+        resourceOwner = this
+        val result = runCatching { establishCapture(request, list, root) }
+        if (captureRequests.current !== request) {
+            releaseCapture()
+            return@withLock
+        }
+        val error = result.exceptionOrNull()
+        if (error != null) {
+            Log.w(TAG, "capture did not start", error)
+            cancelCapture(request, error)
+            releaseCapture()
+            return@withLock
+        }
+        request.result.complete(result)
+        watchNetwork()
+        ai.antigem.ui.netcap.NetFloating.attach(applicationContext)
+        statsJob = scope.launch {
+            // The live count is available while the page or bubble has the stream open.
+            combine(NetcapManager.state, NetStore.state, NetStore.connected) { m, s, live -> (if (live) s.sessionFlows else m.flows) to s.capture.paused }
+                .distinctUntilChanged()
+                .collectLatest { (flows, paused) ->
+                    if (captureRequests.current === request) {
+                        runCatching {
+                            val updated = notification(this@NetcapVpnService, apps, flows, root, request.id, paused)
+                            getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, updated)
+                        }.onFailure { Log.w(TAG, "capture notification update failed", it) }
+                    }
+                }
+        }
+    }
+
+    private suspend fun establishCapture(request: Request, list: List<String>, root: Boolean) {
         NetcapManager.init(applicationContext)
-        val result = if (root) runCatching {
+        if (root) {
             // no tunnel: a VPN capture that still runs ends first; then iptables sends the apps to the engine
             if (tunnel != null) {
                 closeTunnel()
@@ -88,7 +147,7 @@ class NetcapVpnService : VpnService() {
             rootActive = true
             apps = list
             NetcapManager.rootStarted(list)
-        } else runCatching {
+        } else {
             if (rootActive) { // a root capture that still runs ends first
                 rootActive = false
                 NetcapRootCapture.stop(applicationContext)
@@ -112,30 +171,12 @@ class NetcapVpnService : VpnService() {
             if (Build.VERSION.SDK_INT >= 29) b.setMetered(false)
             b.setBlocking(false)
             b.setConfigureIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags()))
+            vpnCapture = request
             val pfd = b.establish() ?: throw IllegalStateException(L.netcap.service.vpnDenied)
             tunnel = pfd
             apps = list
             NetcapManager.sendTun(pfd.fileDescriptor, list, MTU)
             waitForVpnNetwork(5_000)
-        }
-        pendingStart?.complete(result)
-        pendingStart = null
-        if (result.isFailure) {
-            Log.w(TAG, "capture did not start", result.exceptionOrNull())
-            shutdown()
-            return
-        }
-        watchNetwork()
-        // the capture bubble over other apps (Network page → ⋮ → Floating bubble)
-        ai.antigem.ui.netcap.NetFloating.attach(applicationContext)
-        statsJob?.cancel()
-        statsJob = scope.launch {
-            // the live count while the page or the bubble keeps the stream open, else the engine's stats (also a count)
-            combine(NetcapManager.state, NetStore.state, NetStore.connected) { m, s, live -> (if (live) s.sessionFlows else m.flows) to s.capture.paused }
-                .distinctUntilChanged()
-                .collectLatest { (flows, paused) ->
-                    getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, notification(apps, flows, paused))
-                }
         }
     }
 
@@ -173,68 +214,91 @@ class NetcapVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        // the user turned the VPN off, or another VPN started
-        shutdown()
+        val revoked = vpnCapture ?: return
+        scope.launch { cancelCapture(revoked) }
+    }
+
+    private fun stopWhenClean() {
+        if (activeCapture == null) {
+            stopSelfResult(lastStartId)
+            return
+        }
+        if (stopJob?.isActive == true) return
+        statsJob?.cancel()
+        // Keep the process foreground while any in-flight setup finishes and its root rules are removed.
+        stopJob = captureScope.launch {
+            captureOperations.withLock {
+                if (captureRequests.current != null) return@withLock
+                releaseCapture()
+                if (!destroyed && captureRequests.current == null) stopSelfResult(lastStartId)
+            }
+        }
     }
 
     override fun onDestroy() {
-        closeTunnel()
-        if (rootActive) { // ended without shutdown(): the rules must still go
-            rootActive = false
-            NetcapRootCapture.stopAsync(applicationContext) { NetcapManager.rootStopped() }
+        destroyed = true
+        activeCapture?.let {
+            captureRequests.cancel(it, IllegalStateException(L.netcap.service.vpnDenied), stopService = false)
         }
         netCallback?.let { cb -> runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } }
         netCallback = null
         scope.cancel()
-        running = false
+        closeTunnel()
+        // Root setup can still be returning from IO. Wait for it to record ownership before cleaning up.
+        captureScope.launch { captureOperations.withLock { releaseCapture() } }
         super.onDestroy()
     }
 
     private fun closeTunnel() {
+        vpnCapture = null
         tunnel?.let { runCatching { it.close() } }
         tunnel = null
     }
 
-    private fun shutdown() {
-        statsJob?.cancel()
-        closeTunnel()
-        NetcapManager.tunStopped()
-        if (rootActive) {
-            // the rules go first; the engine's ports stay open (passing traffic unrecorded) until they are gone
-            rootActive = false
-            NetcapRootCapture.stopAsync(applicationContext) { NetcapManager.rootStopped() }
+    private suspend fun releaseCapture() {
+        if (resourceOwner !== this) return
+        try {
+            closeTunnel()
+            NetcapManager.tunStopped()
+            if (rootActive) {
+                // The engine keeps its ports open while the root rules are being removed.
+                rootActive = false
+                NetcapRootCapture.stopAfterCapture(applicationContext)
+                NetcapManager.rootStopped()
+            }
+        } finally {
+            resourceOwner = null
         }
-        running = false
-        pendingStart?.complete(Result.failure(IllegalStateException(L.netcap.service.vpnDenied)))
-        pendingStart = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
-    private fun pendingFlags() = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
-
-    private fun notification(list: List<String>, flows: Int, paused: Boolean = false): Notification {
-        val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26 && nm?.getNotificationChannel(CHANNEL) == null) {
-            nm?.createNotificationChannel(NotificationChannel(CHANNEL, L.netcap.service.channel, NotificationManager.IMPORTANCE_LOW))
-        }
-        val stop = PendingIntent.getService(this, 1, Intent(this, NetcapVpnService::class.java).setAction(ACTION_STOP), pendingFlags())
-        val pause = PendingIntent.getService(this, 2, Intent(this, NetcapVpnService::class.java).setAction(ACTION_PAUSE), pendingFlags())
-        // a tap opens the Network page (in the main app, or the Interceptor window when that was used last)
-        val open = PendingIntent.getActivity(this, 0, ai.antigem.ui.netcap.NetFloating.openIntent(this), pendingFlags())
-        return NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_notif_antigem)
-            .setContentTitle(if (paused) L.netcap.ui.notifPaused else if (rootMode) L.netcap.service.capturingRoot else L.netcap.service.capturing)
-            .setContentText(L.netcap.service.status(list.joinToString(", ").ifEmpty { "…" }, flows))
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(open)
-            .addAction(0, if (paused) L.netcap.ui.resume else L.common.pause, pause)
-            .addAction(0, L.common.stop, stop)
-            .build()
     }
 
     companion object {
+        private fun pendingFlags() = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        private fun notification(context: Context, list: List<String>, flows: Int, root: Boolean,
+                                 id: String?, paused: Boolean = false): Notification {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= 26 && nm?.getNotificationChannel(CHANNEL) == null) {
+                nm?.createNotificationChannel(NotificationChannel(CHANNEL, L.netcap.service.channel, NotificationManager.IMPORTANCE_LOW))
+            }
+            fun action(action: String, code: Int): PendingIntent {
+                val intent = Intent(context, NetcapVpnService::class.java).setAction(action)
+                if (id != null) intent.setData(Uri.fromParts("antigem-netcap", id, null)).putExtra(EXTRA_CAPTURE_ID, id)
+                return PendingIntent.getService(context, code, intent, pendingFlags())
+            }
+            // a tap opens the Network page (in the main app, or the Interceptor window when that was used last)
+            val open = PendingIntent.getActivity(context, 0, ai.antigem.ui.netcap.NetFloating.openIntent(context), pendingFlags())
+            return NotificationCompat.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notif_antigem)
+                .setContentTitle(if (paused) L.netcap.ui.notifPaused else if (root) L.netcap.service.capturingRoot else L.netcap.service.capturing)
+                .setContentText(L.netcap.service.status(list.joinToString(", ").ifEmpty { "…" }, flows))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+                .addAction(0, if (paused) L.netcap.ui.resume else L.common.pause, action(ACTION_PAUSE, 2))
+                .addAction(0, L.common.stop, action(ACTION_STOP, 1))
+                .build()
+        }
+
         private const val TAG = "NetcapVpn"
         private const val CHANNEL = "netcap_capture"
         private const val NOTIF_ID = 7310
@@ -246,11 +310,19 @@ class NetcapVpnService : VpnService() {
         const val ACTION_PAUSE = "ai.antigem.netcap.PAUSE"
         const val EXTRA_APPS = "apps"
         const val EXTRA_ROOT = "root"
+        private const val EXTRA_CAPTURE_ID = "capture_id"
+        private const val EXTRA_NOTIFICATION = "notification"
 
-        @Volatile var running = false
-            private set
+        private val captureRequests = NetcapCaptureRequests()
+        val running: Boolean get() = captureRequests.current != null || resourceOwner != null
 
-        @Volatile private var pendingStart: CompletableDeferred<Result<Unit>>? = null
+        // Cleanup must outlive the service when root is still installing rules. A replacement waits its turn.
+        private val captureScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        private val captureOperations = Mutex()
+        @Volatile private var resourceOwner: NetcapVpnService? = null
+
+        private fun cancelCapture(request: Request, error: Throwable = IllegalStateException(L.netcap.service.vpnDenied)) =
+            captureRequests.cancel(request, error)
 
         /** Starts capturing [apps]: asks for the VPN permission when needed, then waits until the engine has the tunnel. */
         suspend fun startCapture(context: Context, apps: List<String>): Result<Unit> {
@@ -270,25 +342,37 @@ class NetcapVpnService : VpnService() {
             if (!root && VpnService.prepare(context) != null && !NetcapConsentActivity.ask(context)) {
                 return Result.failure(IllegalStateException(L.netcap.service.vpnDenied))
             }
-            val d = CompletableDeferred<Result<Unit>>()
-            pendingStart?.complete(Result.failure(IllegalStateException("replaced by a new capture")))
-            pendingStart = d
-            running = true
-            ContextCompat.startForegroundService(context,
-                Intent(context, NetcapVpnService::class.java).setAction(ACTION_START).putStringArrayListExtra(EXTRA_APPS, ArrayList(apps))
-                    .putExtra(EXTRA_ROOT, root))
+            val request = Request()
+            withContext(Dispatchers.Main.immediate) {
+                try {
+                    val intent = Intent(context, NetcapVpnService::class.java).setAction(ACTION_START)
+                        .putStringArrayListExtra(EXTRA_APPS, ArrayList(apps)).putExtra(EXTRA_ROOT, root)
+                        .putExtra(EXTRA_CAPTURE_ID, request.id)
+                        .putExtra(EXTRA_NOTIFICATION, notification(context, apps, 0, root, request.id))
+                    ContextCompat.startForegroundService(context, intent)
+                    captureRequests.replace(request)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "capture service could not start", e)
+                    request.result.complete(Result.failure(e))
+                }
+            }
             // root: the root prompt may wait for the user (30 s), then the script runs
-            val r = withTimeoutOrNull(if (root) 150_000 else 30_000) { d.await() }
-                ?: Result.failure(IllegalStateException(if (root) "the root capture did not start in 150 s" else "the VPN did not start in 30 s"))
-            if (r.isSuccess) NetcapManager.Prefs.setLastApps(context, apps)
+            val r = withTimeoutOrNull(if (root) 150_000 else 30_000) { request.result.await() }
+                ?: withContext(Dispatchers.Main.immediate) {
+                    if (!request.result.isCompleted) {
+                        cancelCapture(request, IllegalStateException(if (root) "the root capture did not start in 150 s" else "the VPN did not start in 30 s"))
+                    }
+                    request.result.await()
+                }
+            if (r.isSuccess) withContext(Dispatchers.Main.immediate) {
+                if (captureRequests.current === request) NetcapManager.Prefs.setLastApps(context, apps)
+            }
             return r
         }
 
-        private val restartScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-
         /** The app picker was left with other apps while capturing: one restart with [apps], a toast says how it went. */
         fun restartWith(context: Context, apps: List<String>) {
-            restartScope.launch {
+            captureScope.launch {
                 val r = startCapture(context, apps)
                 ai.antigem.ui.components.AppToastHelper.showToast(
                     r.exceptionOrNull()?.let { it.message ?: it.toString() } ?: L.netcap.ui.captureRestarted(apps.size)
@@ -297,13 +381,12 @@ class NetcapVpnService : VpnService() {
         }
 
         /** Stops the capture; when the VPN already stopped, makes sure nothing still says it runs. */
-        fun stop(context: Context) {
-            if (!running) {
-                NetcapManager.tunStopped()
-                return
+        fun stop() {
+            val request = captureRequests.current
+            captureScope.launch(Dispatchers.Main.immediate) {
+                if (request != null) cancelCapture(request)
+                else if (captureRequests.current == null) NetcapManager.tunStopped()
             }
-            runCatching { context.startService(Intent(context, NetcapVpnService::class.java).setAction(ACTION_STOP)) }
-                .onFailure { NetcapManager.tunStopped() }
         }
     }
 }

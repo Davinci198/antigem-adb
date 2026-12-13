@@ -12,8 +12,10 @@ import ai.antigem.ui.components.pet.PetKind
 import ai.antigem.ui.components.pet.PetLook
 import ai.antigem.ui.components.pet.PetPower
 import ai.antigem.ui.components.pet.PetSettings
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import ai.antigem.ui.components.rememberPetPreviewController
 import ai.antigem.ui.components.toggleRowSemantics
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -749,8 +751,8 @@ private fun PicturePetsSection(
     var result by remember { mutableStateOf<ai.antigem.ui.components.pet.pack.PetPacks.ImportResult?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var showAi by remember { mutableStateOf(false) }
-    val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         busy = true
         scope.launch {
             try {
@@ -1054,8 +1056,8 @@ fun PackEditScreen(packId: String, onGone: () -> Unit = {}) {
     var confirmDelete by remember { mutableStateOf(false) }
     var exported by remember { mutableStateOf<String?>(null) }
     val setLook: (ai.antigem.ui.components.pet.pack.PackLook) -> Unit = { l -> update { it.withPackLook(packId, l) } }
-    val saver = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val saver = rememberFilePickerLauncher(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         scope.launch {
             exported = runCatching {
                 context.contentResolver.openOutputStream(uri)?.use { ai.antigem.ui.components.pet.pack.PetPacks.exportZip(packId, it) }

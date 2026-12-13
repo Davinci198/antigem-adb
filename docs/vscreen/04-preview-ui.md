@@ -15,15 +15,14 @@ All strings go to `strings.xml` (new keys; translations follow the deferred i18n
 
 ## Preview screen (`ui/vscreen/VScreenScreen.kt`)
 
-A screen of its own (a route like the other settings pages), **not** new state inside ChatScreen: ChatScreen's content
-lambdas are at the JVM capture limit.
+The standalone activity and the overlay in the main app window share the preview and its controls.
 
 ```
 ┌───────────────────────────────┐
 │ ← Virtual screen   ● AI active│  top bar: back, status dot (AI used it in the last 5 s)
 ├───────────────────────────────┤
 │                               │
-│     live virtual screen       │  SurfaceView, aspect-fit, ≤ 30 fps
+│     live virtual screen       │  aspect-fit, ≤ 30 fps
 │     (touch passes through)    │
 │                               │
 ├───────────────────────────────┤
@@ -43,14 +42,16 @@ lambdas are at the JVM capture limit.
 - **Stop**: same as `android_virtual_screen stop`, after a confirm dialog when an app is on it.
 - **Typing**: the virtual screen has no keyboard (IME policy `HIDE`), so the text box sends text to the focused field.
   Enter → ENTER key on N.
-- Frames are drawn only while this screen is resumed; leaving it stops the frame pump.
+- The preview draws frames while it is open and resumed. The display and frame reader stay active for automation
+  screenshots when the preview is minimized.
 
 ## Entry points
 
 1. Settings → Android Automation → Open virtual screen.
 2. The ongoing notification's **Watch** button.
-3. In chat: android tool cards whose call targeted the virtual screen get a small "Watch" link. It lives inside the
-   tool-card composable, so ChatScreen gets no new captured locals.
+3. In the main app window, a circular **Virtual screen** button appears while the display is running. Drag it to move
+   it or tap to open the live preview. Minimize or press Back to return to the button.
+   Android tool cards can also open the standalone preview via **Watch**.
 
 ## Ongoing notification
 

@@ -62,6 +62,8 @@ import ai.antigem.data.teams.health.MemberHealth
 import ai.antigem.ui.chat.ChatViewModel
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
+import ai.antigem.ui.components.rememberFilePickerLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 
 /** Where the Teams page is (a small stack: back goes one step). */
 sealed interface TeamsRoute {
@@ -80,21 +82,53 @@ sealed interface TeamsRoute {
 /** The Teams page (docs/teams/08-ui.md): People and Chats; a member's page; the member editor; Settings → Teams. */
 @Composable
 fun TeamsScreen(vm: ChatViewModel, isVisible: Boolean, onClose: () -> Unit, onShowChat: () -> Unit) {
+    val startupState by TeamCore.startupState.collectAsState()
+    if (startupState != TeamCore.StartupState.READY) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.statusBarsPadding()) {
+                TeamsTopBar(title = L.teams.screen.teams, onBack = onClose)
+                Column(
+                    Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (startupState == TeamCore.StartupState.STORAGE_UNAVAILABLE) {
+                        Text(L.teams.screen.storageUnavailable)
+                        TextButton(onClick = TeamCore::retryStartup) { Text(L.common.retry) }
+                    } else {
+                        Text(L.common.loading)
+                    }
+                }
+            }
+        }
+        return
+    }
     val stack = remember { mutableStateListOf<TeamsRoute>(TeamsRoute.Home) }
     val route = stack.lastOrNull() ?: TeamsRoute.Home
+    var closeAfterEdit by remember { mutableStateOf(false) }
     // a page leaves only itself, only while it is on top: a page that closes twice (Delete, then "my team is gone")
     // must not take the page below with it (found 2026-12-05: deleting a team emptied the stack and crashed)
     fun popIf(r: TeamsRoute) { if (stack.size > 1 && stack.last() == r) stack.removeAt(stack.lastIndex) }
     val wanted by TeamsNav.member.collectAsState()
     LaunchedEffect(wanted) {
         val id = wanted ?: return@LaunchedEffect
+        closeAfterEdit = false
         stack.removeAll { it !is TeamsRoute.Home }
         stack.add(TeamsRoute.MemberPage(id))
         TeamsNav.memberShown()
     }
+    val wantedEdit by TeamsNav.editMember.collectAsState()
+    LaunchedEffect(wantedEdit) {
+        val id = wantedEdit ?: return@LaunchedEffect
+        closeAfterEdit = true
+        stack.removeAll { it !is TeamsRoute.Home }
+        stack.add(TeamsRoute.Edit(id))
+        TeamsNav.editMemberShown()
+    }
     val wantedChat by TeamsNav.chat.collectAsState()
     LaunchedEffect(wantedChat) {
         val id = wantedChat ?: return@LaunchedEffect
+        closeAfterEdit = false
         stack.removeAll { it !is TeamsRoute.Home }
         stack.add(TeamsRoute.ChatRoute(id))
         TeamsNav.chatShown()
@@ -102,10 +136,18 @@ fun TeamsScreen(vm: ChatViewModel, isVisible: Boolean, onClose: () -> Unit, onSh
     val wantedTask by TeamsNav.task.collectAsState()
     LaunchedEffect(wantedTask) {
         val id = wantedTask ?: return@LaunchedEffect
+        closeAfterEdit = false
         stack.add(TeamsRoute.TaskRoute(id))
         TeamsNav.taskShown()
     }
-    BackHandler(enabled = isVisible && stack.size > 1) { stack.removeAt(stack.lastIndex) }
+    BackHandler(enabled = isVisible && stack.size > 1) {
+        val leavingDirectEdit = closeAfterEdit && stack.lastOrNull() is TeamsRoute.Edit
+        stack.removeAt(stack.lastIndex)
+        if (leavingDirectEdit) {
+            closeAfterEdit = false
+            onClose()
+        }
+    }
     val scope = rememberCoroutineScope()
     val openChat: (TeamSession) -> Unit = { s ->
         vm.openChatFromOutside(s.nativeChatId, s.agent)
@@ -142,7 +184,12 @@ fun TeamsScreen(vm: ChatViewModel, isVisible: Boolean, onClose: () -> Unit, onSh
                 is TeamsRoute.Edit -> MemberEditor(
                     vm = vm, memberId = r.id, onDone = { created ->
                         popIf(r)
-                        if (r.id == null && created != null) stack.add(TeamsRoute.MemberPage(created))
+                        if (closeAfterEdit) {
+                            closeAfterEdit = false
+                            onClose()
+                        } else if (r.id == null && created != null) {
+                            stack.add(TeamsRoute.MemberPage(created))
+                        }
                     }
                 )
                 TeamsRoute.Settings -> TeamsSettings(vm = vm, onBack = { popIf(r) })
@@ -151,7 +198,7 @@ fun TeamsScreen(vm: ChatViewModel, isVisible: Boolean, onClose: () -> Unit, onSh
                 TeamsRoute.Routines -> RoutinesPage(onBack = { popIf(r) }, onChat = { stack.add(TeamsRoute.ChatRoute(it)) })
                 is TeamsRoute.TeamRoute -> TeamPage(vm = vm, teamId = r.id, isVisible = isVisible, onBack = { popIf(r) },
                     onMember = { stack.add(TeamsRoute.MemberPage(it)) })
-                is TeamsRoute.ChatRoute -> TeamChatPage(chatId = r.id, isVisible = isVisible, onBack = { popIf(r) })
+                is TeamsRoute.ChatRoute -> TeamChatPage(vm = vm, chatId = r.id, isVisible = isVisible, onBack = { popIf(r) })
                 is TeamsRoute.TaskRoute -> TaskPage(vm = vm, taskId = r.id, onBack = { popIf(r) },
                     onTask = { stack.add(TeamsRoute.TaskRoute(it)) },
                     onOpenWork = { sid ->
@@ -171,7 +218,7 @@ private fun TeamsHome(
     val context = androidx.compose.ui.platform.LocalContext.current
     var exportAll by remember { mutableStateOf(false) }
     // Import a team: the file is only read here; the review page makes nothing until Create
-    val importer = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+    val importer = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) runCatching { context.contentResolver.openInputStream(uri)?.use { String(it.readBytes()) } ?: error("empty") }
             .mapCatching { ai.antigem.data.teams.share.TeamShare.parse(it).getOrThrow() }
             .fold({ onPlan(it) }, { ai.antigem.ui.components.AppToastHelper.showToast(L.teams.screen.couldntReadItError(it.message ?: ""), ai.antigem.ui.components.ChatToastType.ERROR) })
@@ -188,15 +235,17 @@ private fun TeamsHome(
         Column(Modifier.fillMaxSize()) {
             TeamsTopBar(title = L.teams.screen.teams, onBack = onClose) {
                 var menu by remember { mutableStateOf(false) }
-                IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = L.teams.screen.more) }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text(L.teams.screen.routines) }, onClick = { menu = false; onRoutines() })
-                    DropdownMenuItem(text = { Text(L.teams.screen.importATeam) }, onClick = { menu = false; importer.launch(arrayOf("*/*")) })
-                    if (members.isNotEmpty()) DropdownMenuItem(text = { Text(L.teams.screen.exportEveryone) }, onClick = { menu = false; exportAll = true })
-                    DropdownMenuItem(text = { Text(L.teams.screen.settings) }, onClick = { menu = false; onSettings() })
-                    val company by TeamCore.company.collectAsState()
-                    DropdownMenuItem(text = { Text(if (company.paused) L.teams.screen.resumeEveryone else L.teams.screen.pauseEveryone) },
-                        onClick = { menu = false; TeamCore.setPausedAll(!company.paused) })
+                Box {
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = L.teams.screen.more) }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text(L.teams.screen.routines) }, onClick = { menu = false; onRoutines() })
+                        DropdownMenuItem(text = { Text(L.teams.screen.importATeam) }, onClick = { menu = false; importer.launch(arrayOf("*/*")) })
+                        if (members.isNotEmpty()) DropdownMenuItem(text = { Text(L.teams.screen.exportEveryone) }, onClick = { menu = false; exportAll = true })
+                        DropdownMenuItem(text = { Text(L.teams.screen.settings) }, onClick = { menu = false; onSettings() })
+                        val company by TeamCore.company.collectAsState()
+                        DropdownMenuItem(text = { Text(if (company.paused) L.teams.screen.resumeEveryone else L.teams.screen.pauseEveryone) },
+                            onClick = { menu = false; TeamCore.setPausedAll(!company.paused) })
+                    }
                 }
             }
             var needsOpen by remember { mutableStateOf(false) }

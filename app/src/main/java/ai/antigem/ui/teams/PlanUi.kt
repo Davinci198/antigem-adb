@@ -1,7 +1,7 @@
 package ai.antigem.ui.teams
 
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -196,7 +196,7 @@ private data class RowState(val plan: PlanMember, val include: Boolean, val name
 fun ExportDialog(teamIds: List<String>, title: String, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var withMemory by remember { mutableStateOf(false) }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri: Uri? ->
+    val save = rememberFilePickerLauncher(ActivityResultContracts.CreateDocument("text/markdown")) { uri: Uri? ->
         if (uri != null) runCatching {
             val text = TeamShare.toMarkdown(title, TeamShare.planOf(teamIds, withMemory))
             context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } ?: error("no file")

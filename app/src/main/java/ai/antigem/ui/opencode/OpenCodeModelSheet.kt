@@ -57,6 +57,8 @@ import ai.antigem.i18n.L
 fun OpenCodeModelSheet(backend: OpenCodeChatBackend, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
     val models by backend.availableModels.collectAsState()
     val selected by backend.selectedModelId.collectAsState()
+    val isRunning by backend.isCurrentChatActivelyRunning.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val refreshing by backend.isRefreshingModels.collectAsState()
     val error by backend.modelsError.collectAsState()
     var query by remember { mutableStateOf("") }
@@ -125,8 +127,16 @@ fun OpenCodeModelSheet(backend: OpenCodeChatBackend, onOpenSettings: () -> Unit,
                             border = BorderStroke(1.dp, if (isOn) OpenCodeAccent.copy(alpha = 0.6f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
                             // selectable: TalkBack says "Selected" / "Not selected" (same tap and ripple as clickable)
                             modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clip(RoundedCornerShape(14.dp)).selectable(selected = isOn, role = Role.RadioButton) {
-                                backend.selectModel(m.id)
-                                onDismiss()
+                                if (isRunning) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Wait for the reply to finish or stop it to switch models",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    backend.selectModel(m.id)
+                                    onDismiss()
+                                }
                             }
                         ) {
                             Row(Modifier.padding(horizontal = 14.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -126,17 +126,13 @@ object NetcapRootCapture {
         withContext(Dispatchers.IO) { runStop(c, log) }
     }
 
-    /** [stop] on its own scope (the capture service may be gone before it ends); [then] runs after it. */
-    fun stopAsync(c: Context, then: () -> Unit = {}) {
-        val a = c.applicationContext
+    /** Runs on the capture's cleanup scope, which lives past the Android service instance. */
+    suspend fun stopAfterCapture(c: Context) {
         // shown as running, so the settings page doesn't call the rules "left behind" while they are being removed
         _clear.value = ClearState(running = true)
-        scope.launch {
-            val r = stop(a)
-            r.onFailure { Log.w(TAG, "removing the root capture rules failed: ${it.message}") }
-            _clear.value = if (r.isSuccess) ClearState() else ClearState(ok = false, message = r.exceptionOrNull()?.message)
-            then()
-        }
+        val r = stop(c.applicationContext)
+        r.onFailure { Log.w(TAG, "removing the root capture rules failed: ${it.message}") }
+        _clear.value = if (r.isSuccess) ClearState() else ClearState(ok = false, message = r.exceptionOrNull()?.message)
     }
 
     /** App start: when rules may still be on from a capture that didn't end cleanly this boot, remove them once. */

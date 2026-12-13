@@ -35,7 +35,7 @@ class NetcapTileService : TileService() {
         val c = applicationContext
         if (!NetcapFeature.isActive(c)) { showState(); return }
         if (NetcapManager.state.value.capturing) {
-            NetcapVpnService.stop(c)
+            NetcapVpnService.stop()
             showState()
             return
         }

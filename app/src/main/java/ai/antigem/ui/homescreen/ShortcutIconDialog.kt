@@ -10,7 +10,7 @@ import ai.antigem.ui.jarvis.AvatarCropDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -128,8 +128,8 @@ fun ShortcutIconDialog(request: ShortcutIconPicker.Request, onDone: () -> Unit) 
     }
     val chosenPreview = remember(chosen) { chosen?.let { preview(context, IconCompat.createWithAdaptiveBitmap(it), previewPx) } }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         scope.launch {
             val bmp = JarvisAvatar.decodeSource(context, uri)
             if (bmp == null) Toast.makeText(context, L.homescreen.shortcutIcon.couldntReadThatPicture, Toast.LENGTH_SHORT).show()

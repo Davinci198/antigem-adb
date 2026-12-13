@@ -99,7 +99,9 @@ object IdeDaemonManager {
 
     private var prefs: android.content.SharedPreferences? = null
 
+    @Synchronized
     fun init(context: Context) {
+        if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences("termux_ide_prefs", Context.MODE_PRIVATE)
         val savedName = prefs?.getString("active_proj_name", null)
         val savedPath = prefs?.getString("active_proj_path", null)

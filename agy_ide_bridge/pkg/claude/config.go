@@ -402,6 +402,8 @@ func (m *Manager) handleMcp(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "valid name required"})
 			return
 		}
+		m.mcpMu.Lock()
+		defer m.mcpMu.Unlock()
 		// Claude refuses to add a name it is told to block: adding (or editing) a turned-off server turns it on again
 		if err := m.setMcpTurnedOff(req.Name, false); err != nil {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"success": false, "error": err.Error()})
@@ -443,6 +445,8 @@ func (m *Manager) handleMcp(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "valid name required"})
 			return
 		}
+		m.mcpMu.Lock()
+		defer m.mcpMu.Unlock()
 		args := []string{"mcp", "remove"}
 		if s := q.Get("scope"); s != "" {
 			args = append(args, "--scope", s)

@@ -2,6 +2,7 @@ package ai.antigem.data.teams.safety
 
 import ai.antigem.data.attention.AttentionHub
 import ai.antigem.data.teams.TeamCore
+import ai.antigem.data.teams.store.TeamsDb
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,9 +38,12 @@ object TeamNeeds {
     private val _items = MutableStateFlow<List<Item>>(emptyList())
     val items: StateFlow<List<Item>> = _items.asStateFlow()
 
-    fun reload() {
-        if (!c.attached) return
-        _items.value = c.db.openNeeds().map { r ->
+    private fun reload() {
+        if (c.attached) reload(c.db)
+    }
+
+    internal fun reload(db: TeamsDb) {
+        _items.value = db.openNeeds().map { r ->
             val p = runCatching { JSONObject(r[5] as String? ?: "{}") }.getOrDefault(JSONObject())
             Item(id = r[0] as String, kind = r[1] as String, memberId = r[2] as String?, taskId = r[3] as String?, chatId = r[4] as String?,
                 itemId = p.optString("item"), text = p.optString("text"), tool = p.optString("tool"), why = p.optString("why"),

@@ -11,7 +11,7 @@ import ai.antigem.theme.ClaudeTerracotta
 import ai.antigem.ui.components.mergedIntoRow
 import android.net.Uri
 import android.util.Log
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -168,8 +168,8 @@ internal fun ChatsRestoreDialog(onDismiss: () -> Unit, onStart: (ScriptExecution
         tempCopy = null
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri == null) return@rememberFilePickerLauncher
         dropTempCopy()
         scope.launch {
             copying = true

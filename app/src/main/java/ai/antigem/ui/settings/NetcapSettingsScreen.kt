@@ -370,7 +370,7 @@ internal fun NetcapSettingsScreen(cardBg: Color, cardBorder: BorderStroke) {
                 captureError?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (st.capturing) {
-                        Button(onClick = { NetcapVpnService.stop(context) }) { Text(T.stopCapture) }
+                        Button(onClick = { NetcapVpnService.stop() }) { Text(T.stopCapture) }
                     }
                     val start = {
                         captureBusy = true

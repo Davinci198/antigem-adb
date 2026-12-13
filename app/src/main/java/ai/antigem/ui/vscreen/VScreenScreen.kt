@@ -23,10 +23,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import ai.antigem.data.automation.AndroidAutomation
 import ai.antigem.data.vscreen.VScreen
 import ai.antigem.i18n.L
@@ -71,12 +73,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The virtual screen live: watch, touch, type, Back / Apps / To my screen / Stop. Starts it when it is off. */
+/** The live preview, shared by the standalone activity and the in-app overlay. */
 @Composable
-fun VScreenScreen(onClose: () -> Unit, onLeave: () -> Unit) {
+fun VScreenScreen(
+    onClose: () -> Unit,
+    onLeave: () -> Unit,
+    modifier: Modifier = Modifier,
+    inOverlay: Boolean = false
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by VScreen.state.collectAsState()
+    if (inOverlay && !state.running) return
     var starting by remember { mutableStateOf(false) }
     var startError by remember { mutableStateOf<String?>(null) }
     var showApps by remember { mutableStateOf(false) }
@@ -84,6 +92,17 @@ fun VScreenScreen(onClose: () -> Unit, onLeave: () -> Unit) {
     var typed by remember { mutableStateOf("") }
     var aiActive by remember { mutableStateOf(false) }
     var tasks by remember { mutableStateOf<List<VScreen.Task>>(emptyList()) }
+    var resumed by remember { mutableStateOf(false) }
+    val previewOwner = remember { Any() }
+
+    LifecycleResumeEffect(previewOwner) {
+        VScreen.setPreviewVisible(previewOwner, true)
+        resumed = true
+        onPauseOrDispose {
+            resumed = false
+            VScreen.setPreviewVisible(previewOwner, false)
+        }
+    }
 
     suspend fun start() {
         starting = true
@@ -91,10 +110,10 @@ fun VScreenScreen(onClose: () -> Unit, onLeave: () -> Unit) {
         VScreen.ensureRunning(context).onFailure { startError = it.message }
         starting = false
     }
-    LaunchedEffect(Unit) { if (!VScreen.state.value.running) start() }
+    if (!inOverlay) LaunchedEffect(Unit) { if (!VScreen.state.value.running) start() }
     // the status dot and which apps are where, while this is shown
-    LaunchedEffect(state.running) {
-        while (state.running) {
+    LaunchedEffect(resumed, state.displayId) {
+        while (resumed && state.running) {
             aiActive = System.currentTimeMillis() - VScreen.aiUsedAt < 5_000
             tasks = runCatching { VScreen.tasks() }.getOrDefault(emptyList())
             delay(1_500)
@@ -104,11 +123,17 @@ fun VScreenScreen(onClose: () -> Unit, onLeave: () -> Unit) {
     val front = here.firstOrNull()?.pkg
 
     // a Surface, so text and icons get the theme's content colour
-    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
-        // top bar: back, title, AI-active dot, app in front
+    val windowPadding = if (inOverlay) Modifier else Modifier.systemBarsPadding().imePadding()
+    Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Column(Modifier.fillMaxSize().then(windowPadding)) {
+        // back or minimize, title, AI activity and the app in front
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = L.common.back) }
+            IconButton(onClick = onClose) {
+                Icon(
+                    imageVector = if (inOverlay) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = if (inOverlay) L.vscreen.screen.minimize else L.common.back
+                )
+            }
             Column(Modifier.weight(1f)) {
                 Text(L.vscreen.screen.title, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 if (state.running) Text(front?.let { appLabel(context, it) } ?: L.vscreen.screen.nothingOpen, fontSize = 11.5.sp,
@@ -124,7 +149,7 @@ fun VScreenScreen(onClose: () -> Unit, onLeave: () -> Unit) {
         // the screen
         Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
             if (state.running) {
-                AndroidView(factory = { VScreenView(it) }, modifier = Modifier.fillMaxSize())
+                if (resumed) AndroidView(factory = { VScreenView(it) }, modifier = Modifier.fillMaxSize())
             } else Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                 if (starting) {
                     CircularProgressIndicator(Modifier.size(28.dp), color = Color.White)
@@ -174,7 +199,7 @@ fun VScreenScreen(onClose: () -> Unit, onLeave: () -> Unit) {
                     }
                 }
                 BarButton(Icons.Outlined.Stop, L.common.stop) {
-                    if (here.isNotEmpty()) confirmStop = true else scope.launch { VScreen.stop(); onClose() }
+                    if (inOverlay || here.isNotEmpty()) confirmStop = true else scope.launch { VScreen.stop(); onClose() }
                 }
             }
         }

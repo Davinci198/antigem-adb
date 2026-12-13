@@ -57,7 +57,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +67,7 @@ import ai.antigem.data.agent.opencode.OpenCodeChatBackend
 import ai.antigem.data.agent.opencode.a
 import ai.antigem.data.agent.opencode.o
 import ai.antigem.data.agent.opencode.str
+import ai.antigem.data.remote.McpDeviceId
 import ai.antigem.theme.ClaudeTerracotta
 import ai.antigem.theme.GeminiBlue
 import ai.antigem.theme.GeminiPurple
@@ -79,7 +79,9 @@ import ai.antigem.ui.components.OpenCodeAccent
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 import ai.antigem.i18n.L
+import ai.antigem.ui.settings.McpDeviceIdWarning
 import ai.antigem.ui.settings.SettingsSection
+import ai.antigem.ui.settings.currentMcpDeviceId
 import ai.antigem.ui.settings.search.searchableSetting
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -92,7 +94,8 @@ private data class McpDraft(
     val headers: String = "",
     val command: String = "",
     val env: String = "",
-    val isNew: Boolean = true
+    val isNew: Boolean = true,
+    val refreshDeviceId: Boolean = false
 )
 
 private class OpenCodeMcpPreset(val name: String, val subtitle: String, val icon: ImageVector, val accent: Color, val draft: McpDraft?)
@@ -130,7 +133,6 @@ private fun splitCommand(text: String): List<String> {
 @Composable
 fun OpenCodeMcpPage(backend: OpenCodeChatBackend, onOpenRea: () -> Unit = {}, onOpenReaGroups: () -> Unit = {}) {
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
     var servers by remember { mutableStateOf<List<OpenCodeBridgeClient.McpServer>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -146,8 +148,8 @@ fun OpenCodeMcpPage(backend: OpenCodeChatBackend, onOpenRea: () -> Unit = {}, on
     }
     LaunchedEffect(Unit) { reload() }
 
-    val deviceId = remember(context) { ai.antigem.data.remote.LocalServerAuth.key(context) }
-    val deviceHeaders = if (deviceId.isNotBlank()) mapOf("X-Device-Id" to deviceId) else emptyMap()
+    val deviceId = currentMcpDeviceId()
+    val deviceHeaders = mapOf(McpDeviceId.HEADER to deviceId)
     val bridge = ai.antigem.data.remote.AndroidLocalBridgeServer
     fun local(name: String, path: String) = McpDraft(name = name, url = "http://127.0.0.1:${bridge.DEFAULT_PORT}$path", headers = lines(deviceHeaders))
     // the Network Interceptor preset only while it is on (Settings → Network Interceptor)
@@ -258,27 +260,34 @@ fun OpenCodeMcpPage(backend: OpenCodeChatBackend, onOpenRea: () -> Unit = {}, on
         }
         servers.forEachIndexed { i, srv ->
             if (i > 0) HorizontalDivider(Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-            val (label, color) = when (srv.status) {
+            val c = srv.config
+            val url = c.str("url")
+            val headers = c.o("headers")?.mapValues { (it.value as? JsonPrimitive)?.content.orEmpty() }.orEmpty()
+            val deviceIdOutdated = srv.saved && c.str("type") == "remote" && McpDeviceId.needsUpdate(url, headers, deviceId)
+            val status = if (deviceIdOutdated && srv.status != "disabled") "failed" else srv.status
+            val (label, color) = when (status) {
                 "connected" -> L.opencode.mcp.connected to OpenCodeAccent
                 "failed" -> L.common.failed to MaterialTheme.colorScheme.error
                 "disabled" -> L.common.disabled to MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
                 "needs_auth", "needs_client_registration" -> L.common.needsSignIn to ai.antigem.theme.AppColors.warning
                 "pending" -> L.common.connecting to ai.antigem.theme.AppColors.warning
                 null -> L.opencode.mcp.connectsWithTheNextChat to MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                else -> srv.status to MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                else -> status to MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             }
             Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Hub, null, tint = OpenCodeAccent, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(srv.name, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val where = srv.config?.let { c -> c.str("url") ?: c.a("command")?.joinToString(" ") { (it as? JsonPrimitive)?.content.orEmpty() } }
+                    val where = url ?: c.a("command")?.joinToString(" ") { (it as? JsonPrimitive)?.content.orEmpty() }
                     where?.let { Text(it, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f), maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     Text(
                         label + if (!srv.saved) L.opencode.mcp.fromYourOpencodeConfig else "",
                         fontSize = 11.sp, color = color
                     )
-                    srv.error?.let { Text(it, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    if (!deviceIdOutdated) srv.error?.let {
+                        Text(it, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 // off: an OpenCode policy keeps it out of every chat (any server, also ones from the user's own config)
                 if (toggling == srv.name) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OpenCodeAccent)
@@ -301,16 +310,15 @@ fun OpenCodeMcpPage(backend: OpenCodeChatBackend, onOpenRea: () -> Unit = {}, on
                 )
                 if (srv.saved) {
                     TextButton(onClick = {
-                        val c = srv.config
-                        draft = if (c?.str("type") == "local") McpDraft(
+                        draft = if (c.str("type") == "local") McpDraft(
                             name = srv.name, remote = false,
                             command = c.a("command").orEmpty().joinToString(" ") { e -> (e as? JsonPrimitive)?.content.orEmpty().let { if (it.contains(' ')) "\"$it\"" else it } },
                             env = c.o("environment")?.entries?.joinToString("\n") { "${it.key}=${(it.value as? JsonPrimitive)?.content.orEmpty()}" }.orEmpty(),
                             isNew = false
                         ) else McpDraft(
-                            name = srv.name, url = c.str("url").orEmpty(),
-                            headers = c.o("headers")?.entries?.joinToString("\n") { "${it.key}: ${(it.value as? JsonPrimitive)?.content.orEmpty()}" }.orEmpty(),
-                            isNew = false
+                            name = srv.name, url = url.orEmpty(),
+                            headers = lines(if (deviceIdOutdated) McpDeviceId.withCurrentHeader(headers, deviceId) else headers),
+                            isNew = false, refreshDeviceId = deviceIdOutdated
                         )
                     }) { Text(L.common.edit) }
                     IconButton(onClick = {
@@ -323,14 +331,21 @@ fun OpenCodeMcpPage(backend: OpenCodeChatBackend, onOpenRea: () -> Unit = {}, on
                     }) { Icon(Icons.Outlined.Delete, L.common.remove, tint = MaterialTheme.colorScheme.error) }
                 }
             }
+            if (deviceIdOutdated) McpDeviceIdWarning(Modifier.padding(top = 4.dp))
         }
     }
 
     draft?.let { d ->
         McpServerDialog(d, onDismiss = { draft = null }) { saved, done ->
             scope.launch {
-                val r = if (saved.remote) backend.client.addRemoteMcp(saved.name.trim(), saved.url.trim(), parsePairs(saved.headers, ':'))
-                else backend.client.addLocalMcp(saved.name.trim(), splitCommand(saved.command), parsePairs(saved.env, '='))
+                val name = saved.name.trim()
+                val r = if (saved.remote) {
+                    val url = saved.url.trim()
+                    val entered = parsePairs(saved.headers, ':')
+                    val headers = if (d.refreshDeviceId) McpDeviceId.editedHeaders(url, entered, deviceId) else entered
+                    if (d.refreshDeviceId && url == d.url.trim()) backend.client.updateMcpHeaders(name, d.url, headers)
+                    else backend.client.addRemoteMcp(name, url, headers)
+                } else backend.client.addLocalMcp(name, splitCommand(saved.command), parsePairs(saved.env, '='))
                 r.onSuccess {
                     AppToastHelper.showToast("${saved.name.trim()} saved", ChatToastType.SUCCESS)
                     draft = null
@@ -353,6 +368,9 @@ private fun McpServerDialog(initial: McpDraft, onDismiss: () -> Unit, onSave: (M
         title = { Text(if (initial.isNew) L.opencode.mcp.addAnMcpServer else L.opencode.mcp.editName(initial.name), fontWeight = FontWeight.Bold) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (initial.refreshDeviceId && d.remote && McpDeviceId.isAppEndpoint(d.url)) {
+                    Text(L.settings.mcpDeviceId.saveHint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))
+                }
                 OutlinedTextField(
                     d.name, { d = d.copy(name = it) }, label = { Text(L.common.name) }, singleLine = true, enabled = initial.isNew,
                     isError = d.name.isNotBlank() && !nameOk, modifier = Modifier.fillMaxWidth()

@@ -562,7 +562,15 @@ class DshChatBackend(
         return (m?.displayName ?: DshPreferences.modelOf(modelId)) + if (providerName.isNotBlank()) " · $providerName" else ""
     }
 
+    /** True when the caller explicitly picked a model/effort on the open chat (prevents async load from overwriting it). */
+    @Volatile
+    private var controlsOverridden = false
+
+    /** The model DeepSeek Harness uses when no explicit model is chosen. */
+    fun resolvedDefaultModel(): String = defaultModelId()
+
     fun selectModel(modelId: String) {
+        controlsOverridden = true
         _selectedModelId.value = modelId
         if (rememberChoices) prefs.setModel(modelId)
         syncEfforts()
@@ -571,6 +579,7 @@ class DshChatBackend(
     }
 
     fun selectEffort(effort: String) {
+        controlsOverridden = true
         _effort.value = effort
         if (rememberChoices) prefs.setEffort(effort)
     }
@@ -692,6 +701,7 @@ class DshChatBackend(
     }
 
     override fun selectConversation(id: String) {
+        controlsOverridden = false
         val conv = _conversations.value.find { it.id == id }
             ?: Conversation(id = id, title = L.agent.dshChatBackend.deepseekHarnessChat, sessionId = id, agent = AgentKind.DSH)
         store.currentConversation.value = conv
@@ -703,6 +713,7 @@ class DshChatBackend(
         wantedId = id
         _conversationError.value = null
         _isLoadingConversation.value = true
+        _isStreaming.value = conv.isRunning
         _pendingApprovals.value = emptyList()
         _queuedMessages.value = emptyList()
         _messages.value = emptyList()
@@ -749,7 +760,7 @@ class DshChatBackend(
             else transcript.modelSelection(cached?.selection)
         selection?.let {
             rememberSessionModel(id, it, requestedAt)
-            showModelSelection(it)
+            if (!controlsOverridden) showModelSelection(it)
         }
         refreshFacts()
         emitNow()

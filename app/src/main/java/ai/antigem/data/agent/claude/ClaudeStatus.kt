@@ -38,6 +38,11 @@ enum class ClaudeStatus(
     val dotColor: Color
         get() = Color(colorHex)
 
+    internal val needsSignIn: Boolean get() = this == SIGNED_OUT || this == SIGNING_IN
+
+    internal fun withCustomModels(hasCustomModels: Boolean): ClaudeStatus =
+        if (needsSignIn && hasCustomModels) READY else this
+
     /** Messages can go out; the CLI itself reports anything the status check could not see. */
     val canSend: Boolean
         get() = this == READY || this == CHECKING || this == ERROR

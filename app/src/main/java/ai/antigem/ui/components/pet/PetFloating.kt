@@ -1,6 +1,9 @@
 package ai.antigem.ui.components.pet
 
 import ai.antigem.MainActivity
+import ai.antigem.data.homescreen.HomeLinks
+import ai.antigem.data.preferences.AuthPreferences
+import ai.antigem.data.service.BackgroundRecovery
 import ai.antigem.data.voice.VoiceCallLauncher
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.i18n.L
@@ -10,6 +13,7 @@ import ai.antigem.ui.components.PetMenu
 import ai.antigem.ui.components.PetSession
 import ai.antigem.ui.components.anchorAboveHead
 import android.annotation.SuppressLint
+import android.app.AppOpsManager
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
@@ -77,17 +81,25 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+internal fun outsidePetSettings(prefs: AuthPreferences) =
+    combine(prefs.isGemmyEnabled, prefs.hasSeenGemmyIntro, prefs.petSettingsJson) { enabled, intro, json ->
+        if (enabled && intro) PetSettings.fromJson(json).takeIf { it.outside } else null
+    }
 
 /**
  * The pet over other apps (Settings → Pets → Outside AntiGem, off by default): once AntiGem leaves the screen the pet
@@ -129,6 +141,7 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
     private var app: Context? = null
     private var wm: WindowManager? = null
     private var attached = false
+    private val refresh = MutableStateFlow(0)
 
     /** The app's chat state (null once that screen is gone for good): tells whether an agent works. */
     private val chat = MutableStateFlow<ChatViewModel?>(null)
@@ -231,44 +244,67 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
 
     private var session: Session? = null
 
-    /** Starts following the pet's settings and the app (MainActivity calls it every time it is created). Main thread. */
-    fun attach(context: Context, vm: ChatViewModel) {
-        chat.value = vm
-        // that screen is gone for good (the app was closed): no agent state from it any more
-        vm.addCloseable(java.lang.AutoCloseable { if (chat.value === vm) chat.value = null })
-        if (attached) return
-        attached = true
+    /** Service restarts can show the pet using saved settings. A chat screen supplies agent state when opened. */
+    fun attach(context: Context, vm: ChatViewModel? = null) {
         val a = context.applicationContext
+        if (BackgroundRecovery.hasExited(a)) return
+        if (vm != null && chat.value !== vm) {
+            chat.value = vm
+            vm.addCloseable(java.lang.AutoCloseable { if (chat.value === vm) chat.value = null })
+        }
+        if (attached) {
+            refresh.update { it + 1 }
+            return
+        }
+        val prefs = try {
+            vm?.authPreferences ?: AuthPreferences(a)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not initialize pet settings", e)
+            return
+        }
         app = a
-        wm = a.getSystemService(WindowManager::class.java)
         savedStateController.performRestore(null)
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
-        val prefs = vm.authPreferences
+        attached = true
 
         scope.launch {
-            val chosen = combine(prefs.isGemmyEnabled, prefs.hasSeenGemmyIntro, prefs.petSettingsJson) { on, intro, json ->
-                if (on && intro) PetSettings.fromJson(json).takeIf { it.outside } else null
+            val chosen = outsidePetSettings(prefs).catch { e ->
+                Log.w(TAG, "Could not read pet settings", e)
+                emit(null)
             }
-            combine(chosen, PetSession.hidden, hiddenOutside, VoiceCallLauncher.appVisible, agentTime) { s, hiddenInApp, hidden, appVisible, agent ->
-                s?.takeIf {
-                    !hiddenInApp && !hidden && !appVisible &&
-                        (it.outsideWhen == PetSettings.OUTSIDE_ALWAYS || agent) && Settings.canDrawOverlays(a)
+            val visible = combine(chosen, PetSession.hidden, hiddenOutside, VoiceCallLauncher.appVisible, agentTime) { s, hiddenInApp, hidden, appVisible, agent ->
+                s?.takeIf { !hiddenInApp && !hidden && !appVisible && (it.outsideWhen == PetSettings.OUTSIDE_ALWAYS || agent) }
+            }.distinctUntilChanged()
+            combine(visible, refresh) { settings, _ -> settings }.collectLatest { settings ->
+                show(settings)
+                if (settings != null && petWin == null && mayDraw(a)) {
+                    // A display or its window token can still be settling just after boot.
+                    delay(1000)
+                    show(settings)
                 }
-            }.distinctUntilChanged().collect { show(it) }
+            }
+        }
+        try {
+            a.getSystemService(AppOpsManager::class.java)?.startWatchingMode(
+                AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, a.packageName
+            ) { _, _ -> refresh.update { it + 1 } }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not observe overlay permission", e)
         }
         // hidden from its menu: back once AntiGem is opened
         scope.launch { VoiceCallLauncher.appVisible.collect { if (it) hiddenOutside.value = false } }
         // turned or resized: start again at the same share of the screen
         a.registerComponentCallbacks(object : ComponentCallbacks {
             override fun onConfigurationChanged(newConfig: Configuration) {
-                val ses = session ?: return
                 scope.launch {
-                    if (session !== ses) return@launch
-                    val now = screenArea(a) ?: return@launch
-                    if (now.first != ses.area || now.second != ses.screenW || a.resources.displayMetrics.density != ses.density) {
-                        close()
-                        open(ses.settings)
+                    session?.let { ses ->
+                        val now = screenArea(a)
+                        if (now != null && now.first == ses.area && now.second == ses.screenW &&
+                            a.resources.displayMetrics.density == ses.density
+                        ) return@launch
                     }
+                    close()
+                    refresh.update { it + 1 }
                 }
             }
 
@@ -279,15 +315,30 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
 
     // ------------------------------------------------------------------------------------------------ windows
 
-    private fun show(s: PetSettings?) {
-        if (session?.settings == s) return
+    private fun mayDraw(context: Context): Boolean =
+        !BackgroundRecovery.hasExited(context) && runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+
+    private fun show(settings: PetSettings?) {
+        val a = app ?: return
+        val s = settings?.takeIf { mayDraw(a) }
+        if (session?.settings == s && (s == null || petWin?.view?.parent != null)) return
         close()
-        if (s != null) open(s)
+        if (s == null) return
+        try {
+            open(s)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not open the pet window", e)
+            close()
+        }
     }
 
     private fun open(s: PetSettings) {
         val a = app ?: return
-        val (area, screenW) = screenArea(a) ?: return
+        wm = a.getSystemService(WindowManager::class.java)
+        val (area, screenW) = screenArea(a) ?: run {
+            wm = null
+            return
+        }
         val ses = Session(s, a.resources.displayMetrics.density, area, screenW)
         val sim = ses.sim
         PetHandover.startOutside(sim)
@@ -303,6 +354,17 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
             close()
             return
         }
+        petWin?.view?.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+
+            override fun onViewDetachedFromWindow(view: View) {
+                scope.launch {
+                    if (petWin?.view !== view) return@launch
+                    close()
+                    refresh.update { it + 1 }
+                }
+            }
+        })
         stageWin = addStage(a, ses)
     }
 
@@ -315,6 +377,7 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
         stageWin = remove(stageWin)
         petWin = remove(petWin)
         session = null
+        wm = null
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
     }
 
@@ -450,9 +513,8 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
     /**
      * Double-tap (when set to) and the menu's Open chat / Float: the chat that needs the user most (waiting for an
      * approval or an answer the longest, else the one working that started last; else the chat it was on), in the
-     * floating chat window ([float]) or in AntiGem. The floating window shares the process-wide [ChatViewModel], so
-     * it can open directly even after [MainActivity] is swiped away from Recents; only when [chat] is null does it
-     * fall back to opening AntiGem.
+     * floating chat window ([float]) or in AntiGem. The floating activity can load the shared chat state on demand
+     * after an overlay-only restart.
      */
     /** The pet's short hop first ([PetSim.onOpenChat]), then [openChat] once it has landed; one at a time. */
     private var openJob: Job? = null
@@ -471,15 +533,15 @@ object PetFloating : LifecycleOwner, SavedStateRegistryOwner {
         val a = app ?: return
         val vm = chat.value
         val intent = when {
-            vm == null -> best?.let { ai.antigem.data.homescreen.HomeLinks.intent(a, ai.antigem.data.homescreen.HomeLinks.Target.Chat(it.second, it.first)) }
-                ?: Intent(a, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            float -> {
-                best?.let { vm.openChatFromOutside(it.first, it.second) }
-                Intent(a, ai.antigem.ui.bubble.FloatingChatActivity::class.java).addFlags(
+            float -> Intent(a, ai.antigem.ui.bubble.FloatingChatActivity::class.java).apply {
+                addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
                 )
+                best?.let { data = HomeLinks.uri(HomeLinks.Target.Chat(it.second, it.first)) }
             }
+            vm == null -> best?.let { HomeLinks.intent(a, HomeLinks.Target.Chat(it.second, it.first)) }
+                ?: Intent(a, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             else -> {
                 best?.let {
                     vm.requestViewMode("CHAT")

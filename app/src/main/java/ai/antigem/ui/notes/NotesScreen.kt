@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -111,8 +111,8 @@ fun NotesScreen(
     }
 
     // Export / import: a file the user keeps outside the app (the Linux environment backup doesn't hold the notes)
-    val exportFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
-        uri ?: return@rememberLauncherForActivityResult
+    val exportFile = rememberFilePickerLauncher(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
+        uri ?: return@rememberFilePickerLauncher
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
@@ -124,8 +124,8 @@ fun NotesScreen(
             say(if (ok) L.notes.screen.notesExported else L.notes.screen.couldntSaveTheFile)
         }
     }
-    val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        uri ?: return@rememberLauncherForActivityResult
+    val importFile = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri ?: return@rememberFilePickerLauncher
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { readNotesFile(context, uri) }.mapCatching { NotesRepository.importJson(it).getOrThrow() }

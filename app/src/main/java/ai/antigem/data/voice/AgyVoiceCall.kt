@@ -3,6 +3,7 @@ package ai.antigem.data.voice
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -14,6 +15,8 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import ai.antigem.data.preferences.AuthPreferences
@@ -79,6 +82,7 @@ object AgyVoiceCall {
 
     enum class Phase { IDLE, CONNECTING, LIVE, RECONNECTING, ENDING, FAILED }
     enum class Role { USER, AGENT }
+    enum class AudioOutput { EARPIECE, SPEAKER, BLUETOOTH, HEADPHONES }
 
     /** What a failure needs from the user, beyond trying again. */
     enum class Problem { NONE, UPDATE_AGY, MIC, OTHER }
@@ -97,7 +101,8 @@ object AgyVoiceCall {
         /** Wall-clock time the call was started (the chat's "Voice call started" marker). */
         val startedAtWall: Long = 0L,
         val muted: Boolean = false,
-        val speaker: Boolean = true,
+        val audioOutput: AudioOutput? = null,
+        val audioOutputs: List<AudioOutput> = emptyList(),
         val agentSpeaking: Boolean = false,
         val userSpeaking: Boolean = false,
         val attempt: Int = 0,
@@ -184,7 +189,6 @@ object AgyVoiceCall {
             title = title,
             voice = voice,
             language = language,
-            speaker = AgyVoicePreferences.speaker.value && !AudioRoute.hasHeadset(app),
             statusText = L.voice.agyVoiceCall.gettingTheChatReady,
             startedAtWall = System.currentTimeMillis(),
             log = carryLog
@@ -229,7 +233,7 @@ object AgyVoiceCall {
             }
             if (session !== s) return@launch
 
-            s.route.begin(_state.value.speaker)
+            s.route.begin()
             s.player.start()
             s.startPulses()
             _state.update { it.copy(statusText = L.voice.agyVoiceCall.connectingToTheVoiceAgent) }
@@ -317,12 +321,8 @@ object AgyVoiceCall {
         _state.update { it.copy(log = (it.log + line).takeLast(LOG_MAX)) }
     }
 
-    fun toggleSpeaker() {
-        val on = !_state.value.speaker
-        _state.update { it.copy(speaker = on) }
-        AgyVoicePreferences.setSpeaker(on)
-        session?.route?.route(on)
-    }
+    fun selectAudioOutput(output: AudioOutput): Boolean =
+        _state.value.inCall && session?.route?.select(output) == true
 
     fun setMinimized(minimized: Boolean) = _state.update { it.copy(minimized = minimized) }
 
@@ -714,7 +714,11 @@ object AgyVoiceCall {
         private var micThread: Thread? = null
         private var released = false
 
-        val route = AudioRoute(app)
+        val route = AudioRoute(app) { output, outputs ->
+            _state.update {
+                if (session === this && it.inCall) it.copy(audioOutput = output, audioOutputs = outputs) else it
+            }
+        }
         val player = Player { level, speaking ->
             _voiceLevel.value = level
             if (_state.value.agentSpeaking != speaking) _state.update { it.copy(agentSpeaking = speaking) }
@@ -971,15 +975,28 @@ object AgyVoiceCall {
 
     // ------------------------------------------------------------------------------------------------ routing
 
-    /** Call audio mode, audio focus and speaker / earpiece / headset routing. */
-    private class AudioRoute(context: Context) {
+    /** Owns the call's audio mode, focus and communication device request. */
+    private class AudioRoute(
+        context: Context,
+        private val onOutputChanged: (AudioOutput?, List<AudioOutput>) -> Unit
+    ) {
         private val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         private var focus: AudioFocusRequest? = null
         private var started = false
+        private var closed = false
         private var previousMode = AudioManager.MODE_NORMAL
+        private val callbackHandler = Handler(Looper.getMainLooper())
+        private val deviceCallback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = publishOutputs()
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = publishOutputs()
+        }
+        private val communicationDeviceListener = if (Build.VERSION.SDK_INT >= 31) {
+            AudioManager.OnCommunicationDeviceChangedListener { publishOutputs() }
+        } else null
 
-        fun begin(speaker: Boolean) {
-            if (started) return
+        @Synchronized
+        fun begin() {
+            if (started || closed) return
             started = true
             runCatching {
                 previousMode = am.mode
@@ -997,27 +1014,86 @@ object AgyVoiceCall {
                 am.requestAudioFocus(req)
                 focus = req
             }
-            route(speaker)
+            runCatching { am.registerAudioDeviceCallback(deviceCallback, callbackHandler) }
+                .onFailure { Log.w(TAG, "Watch call audio devices", it) }
+            if (Build.VERSION.SDK_INT >= 31) {
+                communicationDeviceListener?.let { listener ->
+                    runCatching {
+                        am.addOnCommunicationDeviceChangedListener({ callbackHandler.post(it) }, listener)
+                    }.onFailure { Log.w(TAG, "Watch the active call audio device", it) }
+                }
+            }
+            runCatching {
+                val hasHeadset = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .any { it.type != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && it.isHeadset }
+                val preferSpeaker = AgyVoicePreferences.speaker.value && !hasHeadset
+                if (Build.VERSION.SDK_INT >= 31) {
+                    val devices = am.availableCommunicationDevices
+                    val headset = devices.firstOrNull { it.isHeadset }
+                    if (headset != null && am.setCommunicationDevice(headset)) return@runCatching
+                    if (headset != null) Log.w(TAG, "Android rejected the initial ${headset.output} call route")
+                    val fallback = if (headset == null && preferSpeaker) AudioOutput.SPEAKER else AudioOutput.EARPIECE
+                    devices.firstOrNull { it.output == fallback }?.let { am.setCommunicationDevice(it) }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = preferSpeaker
+                }
+            }.onFailure { Log.w(TAG, "Initial call audio route", it) }
+            publishOutputs()
         }
 
-        fun route(speaker: Boolean) {
+        @Synchronized
+        fun select(output: AudioOutput): Boolean {
+            if (!started) return false
+            val selected = runCatching {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    val devices = am.availableCommunicationDevices.filter { it.output == output }
+                    val activeId = am.communicationDevice?.id
+                    val target = devices.firstOrNull { it.id == activeId } ?: devices.firstOrNull()
+                    target != null && am.setCommunicationDevice(target)
+                } else {
+                    if (output != AudioOutput.SPEAKER && output != AudioOutput.EARPIECE) return@runCatching false
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = output == AudioOutput.SPEAKER
+                    true
+                }
+            }.onFailure { Log.w(TAG, "Switch call audio to ${output.name}", it) }.getOrDefault(false)
+            if (selected) AgyVoicePreferences.setSpeaker(output == AudioOutput.SPEAKER)
+            publishOutputs()
+            return selected
+        }
+
+        @Synchronized
+        @Suppress("DEPRECATION")
+        private fun publishOutputs() {
             if (!started) return
             runCatching {
                 if (Build.VERSION.SDK_INT >= 31) {
-                    val devices = am.availableCommunicationDevices
-                    val target = if (speaker) devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    else devices.firstOrNull { it.type in headsetTypes() } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-                    if (target != null) am.setCommunicationDevice(target) else am.clearCommunicationDevice()
+                    val outputs = am.availableCommunicationDevices.mapNotNull { it.output }.distinct().sorted()
+                    onOutputChanged(am.communicationDevice?.output, outputs)
                 } else {
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = speaker
+                    val output = when {
+                        am.isSpeakerphoneOn -> AudioOutput.SPEAKER
+                        am.isBluetoothScoOn -> AudioOutput.BLUETOOTH
+                        am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.output == AudioOutput.HEADPHONES } -> AudioOutput.HEADPHONES
+                        else -> AudioOutput.EARPIECE
+                    }
+                    onOutputChanged(output, listOf(AudioOutput.EARPIECE, AudioOutput.SPEAKER))
                 }
-            }
+            }.onFailure { Log.w(TAG, "Read call audio outputs", it) }
         }
 
+        @Synchronized
         fun end() {
+            closed = true
             if (!started) return
             started = false
+            runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
+            if (Build.VERSION.SDK_INT >= 31) {
+                communicationDeviceListener?.let { listener ->
+                    runCatching { am.removeOnCommunicationDeviceChangedListener(listener) }
+                }
+            }
             runCatching {
                 if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice()
                 else {
@@ -1030,22 +1106,23 @@ object AgyVoiceCall {
             focus = null
         }
 
-        companion object {
-            fun headsetTypes(): Set<Int> = buildSet {
-                add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
-                add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
-                add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-                if (Build.VERSION.SDK_INT >= 26) add(AudioDeviceInfo.TYPE_USB_HEADSET)
-                if (Build.VERSION.SDK_INT >= 31) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
-            }
+        private val AudioDeviceInfo.isHeadset: Boolean
+            get() = output == AudioOutput.BLUETOOTH || output == AudioOutput.HEADPHONES
 
-            /** A headset is plugged in or connected: calls start on it rather than the loudspeaker. */
-            fun hasHeadset(context: Context): Boolean = runCatching {
-                val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                val types = headsetTypes()
-                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in types }
-            }.getOrDefault(false)
-        }
+        private val AudioDeviceInfo.output: AudioOutput?
+            get() = when (type) {
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> AudioOutput.EARPIECE
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> AudioOutput.SPEAKER
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_HEARING_AID,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER -> AudioOutput.BLUETOOTH
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_HEADSET -> AudioOutput.HEADPHONES
+                else -> null
+            }
     }
 
     // ------------------------------------------------------------------------------------------------ sounds

@@ -14,8 +14,7 @@ import ai.antigem.theme.isSystemInDarkThemeRobust
 
 /**
  * The virtual screen's live preview in a window of its own (docs/vscreen/04-preview-ui.md): opened from Settings →
- * Android Automation, the notification's Watch and the Watch link on android tool cards. Its own activity, so the
- * chat screen gets no new state.
+ * Android Automation, the notification's Watch and the Watch link on android tool cards.
  */
 class VScreenActivity : SafeComponentActivity() {
 
@@ -38,15 +37,5 @@ class VScreenActivity : SafeComponentActivity() {
                 VScreenScreen(onClose = { finish() }, onLeave = { moveTaskToBack(true) })
             }
         }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        VScreen.setPreviewVisible(true)
-    }
-
-    override fun onPause() {
-        VScreen.setPreviewVisible(false)
-        super.onPause()
     }
 }

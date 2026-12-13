@@ -40,7 +40,7 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
 
     /** Everything an agent needs to run a member's session. */
     data class Setup(
-        /** Changes whenever anything below changes (the agent then gets the new persona). */
+        /** Changes whenever anything below changes (persona, access, model or effort). */
         val key: String,
         /** Our session id (`team_mcp` identity and OpenCode's agent name). */
         val sessionId: String,
@@ -51,7 +51,9 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
         val folder: String?,
         val model: String,
         val effort: String,
-        val title: String
+        val title: String,
+        /** Hash of persona + access only (so a model-only switch skips expensive agent config reloads). */
+        val personaKey: String = key
     )
 
     private val hub by lazy { AgyHubClient() }
@@ -70,12 +72,13 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
             delay(150)
             val id = b.currentConversation.value?.id ?: error("Could not create the Claude chat")
             s.folder?.let { b.setWorkspaceOfNewChat(it) }
-            s.model.takeIf { it.isNotBlank() }?.let { b.selectModel(it) }
+            val targetModel = s.model.ifBlank { "default" }
+            b.selectModelDirect(targetModel)
             s.effort.takeIf { it.isNotBlank() }?.let { b.setEffort(it) }
             // edits run, everything else asks and the team's broker decides by the member's level (09-safety.md)
             if (s.access != Access.TALK && s.access != Access.READ) b.setPermissionMode("acceptEdits")
             b.teamSetup = claudeSetup(s)
-            ClaudeSession(b, id)
+            ClaudeSession(b, id).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
         }
         AgentKind.CODEX -> {
             val b = newCodex()
@@ -84,9 +87,10 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
             val custom = codexProviderOf(s.model.ifBlank { vm.codexPrefs.model.value }).isNotEmpty()
             if (b.state.value.isBlocking && !(b.state.value == CodexState.SIGNED_OUT && custom)) { b.stop(); error("Codex is not available: ${b.state.value.label}") }
             b.teamSetup = codexSetup(s)
-            val id = runCatching { b.createChatNow(s.folder, s.model.ifBlank { null }) }.getOrElse { b.stop(); throw it }
+            val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.CODEX, b.resolvedDefaultModel()) }
+            val id = runCatching { b.createChatNow(s.folder, targetModel.ifBlank { null }) }.getOrElse { b.stop(); throw it }
             s.effort.takeIf { it.isNotBlank() }?.let { b.selectEffort(it) }
-            CodexSession(b, id)
+            CodexSession(b, id).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
         }
         AgentKind.OPENCODE -> {
             val b = newOpenCode()
@@ -98,17 +102,19 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
             delay(150)
             val id = b.currentConversation.value?.id ?: run { b.stop(); error("Could not create the OpenCode chat") }
             s.folder?.let { b.setWorkspaceOfNewChat(it) }
-            s.model.takeIf { it.isNotBlank() }?.let { b.selectModel(it) }
-            OpenCodeSession(b, id)
+            val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.OPENCODE, b.resolvedDefaultModel()) }
+            if (targetModel.isNotBlank()) b.selectModel(targetModel)
+            OpenCodeSession(b, id).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
         }
         AgentKind.DSH -> {
             if (allowGlobal) ensureDshTools()
             val b = newDsh()
             if (b.state.value.isBlocking) b.refreshStatus()
             if (b.state.value.isBlocking) { b.stop(); error("DeepSeek Harness is not available: ${b.state.value.label}") }
-            val id = runCatching { b.createChatNow(s.folder, s.model.ifBlank { null }) }.getOrElse { b.stop(); throw it }
+            val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.DSH, b.resolvedDefaultModel()) }
+            val id = runCatching { b.createChatNow(s.folder, targetModel.ifBlank { null }) }.getOrElse { b.stop(); throw it }
             s.effort.takeIf { it.isNotBlank() }?.let { b.selectEffort(it) }
-            DshSession(b, id)
+            DshSession(b, id).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
         }
         AgentKind.AGY -> {
             if (allowGlobal) ensureAgyTools()
@@ -118,19 +124,123 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
             val ws = s.folder ?: ai.antigem.data.local.LocalEnvironmentManager.getHomeDir(app).absolutePath
             hub.startCascade(id, enum, if (ws.startsWith("file://")) ws else "file://$ws").getOrThrow()
             vm.agyBackend.rememberChatModel(id, chosen)
-            AgySession(vm, hub, id, enum)
+            AgySession(vm, hub, id, enum).apply { appliedModel = chosen; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
         }
         AgentKind.LOCAL -> error("On-device chats can't be team members")
     }
 
     /** Listens to an existing member chat again (after an app restart) with the current [s]. */
     fun attach(agent: AgentKind, nativeId: String, s: Setup): EngineSession = when (agent) {
-        AgentKind.CLAUDE -> newClaude().also { it.teamSetup = claudeSetup(s); it.selectConversation(nativeId) }.let { ClaudeSession(it, nativeId) }
-        AgentKind.CODEX -> newCodex().also { it.teamSetup = codexSetup(s); it.selectConversation(nativeId) }.let { CodexSession(it, nativeId) }
-        AgentKind.OPENCODE -> newOpenCode().also { it.teamAgent = openCodeAgentId(s.sessionId); it.selectConversation(nativeId) }.let { OpenCodeSession(it, nativeId) }
-        AgentKind.DSH -> newDsh().also { it.selectConversation(nativeId) }.let { DshSession(it, nativeId) }
-        AgentKind.AGY -> AgySession(vm, hub, nativeId, AgyHubClient.resolveModelEnum(s.model.ifBlank { vm.agyBackend.selectedModelId.value }))
+        AgentKind.CLAUDE -> newClaude().let { b ->
+            b.teamSetup = claudeSetup(s)
+            b.selectConversation(nativeId)
+            val targetModel = s.model.ifBlank { "default" }
+            b.selectModelDirect(targetModel)
+            b.setEffort(s.effort.ifBlank { null })
+            ClaudeSession(b, nativeId).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
+        }
+        AgentKind.CODEX -> newCodex().let { b ->
+            b.teamSetup = codexSetup(s)
+            b.selectConversation(nativeId)
+            val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.CODEX, b.resolvedDefaultModel()) }
+            if (targetModel.isNotBlank()) b.selectModelDirect(targetModel)
+            if (s.effort.isNotBlank()) b.selectEffort(s.effort)
+            CodexSession(b, nativeId).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
+        }
+        AgentKind.OPENCODE -> newOpenCode().let { b ->
+            b.teamAgent = openCodeAgentId(s.sessionId)
+            b.selectConversation(nativeId)
+            val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.OPENCODE, b.resolvedDefaultModel()) }
+            if (targetModel.isNotBlank()) b.selectModel(targetModel)
+            OpenCodeSession(b, nativeId).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
+        }
+        AgentKind.DSH -> newDsh().let { b ->
+            b.selectConversation(nativeId)
+            val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.DSH, b.resolvedDefaultModel()) }
+            if (targetModel.isNotBlank()) b.selectModel(targetModel)
+            if (s.effort.isNotBlank()) b.selectEffort(s.effort)
+            DshSession(b, nativeId).apply { appliedModel = targetModel; appliedEffort = s.effort; appliedPersonaKey = s.personaKey }
+        }
+        AgentKind.AGY -> {
+            val chosen = s.model.ifBlank { vm.agyBackend.selectedModelId.value }
+            AgySession(vm, hub, nativeId, AgyHubClient.resolveModelEnum(chosen)).apply {
+                appliedModel = chosen; appliedEffort = s.effort; appliedPersonaKey = s.personaKey
+            }
+        }
         AgentKind.LOCAL -> error("On-device chats can't be team members")
+    }
+
+    /**
+     * Applies any member changes (model, effort, persona/tools) to an already-live or re-attached session before its
+     * next turn runs, so switching models or providers works seamlessly without losing the conversation.
+     */
+    suspend fun sync(session: EngineSession, s: Setup, storedSetupHash: String = "") {
+        val personaChanged = session.appliedPersonaKey != s.personaKey ||
+            (session.appliedPersonaKey.isEmpty() && storedSetupHash.isNotBlank() && storedSetupHash != s.key)
+        when (session) {
+            is ClaudeSession -> {
+                if (personaChanged) session.b.updateTeamSetup(claudeSetup(s))
+                val targetModel = s.model.ifBlank { "default" }
+                if (session.appliedModel != targetModel || session.b.selectedModelId.value != targetModel) {
+                    session.b.selectModelDirect(targetModel)
+                }
+                val targetEffort = s.effort.ifBlank { null }
+                if (session.appliedEffort != s.effort || session.b.effort.value != targetEffort) {
+                    session.b.setEffort(targetEffort)
+                }
+                session.appliedModel = targetModel
+            }
+            is CodexSession -> {
+                if (personaChanged) session.b.teamSetup = codexSetup(s)
+                val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.CODEX, session.b.resolvedDefaultModel()) }
+                if (targetModel.isNotBlank() && (session.appliedModel != targetModel || session.b.selectedModelId.value != targetModel)) {
+                    session.b.selectModelDirect(targetModel)
+                }
+                if (s.effort.isNotBlank() && (session.appliedEffort != s.effort || session.b.effort.value != s.effort)) {
+                    session.b.selectEffort(s.effort)
+                }
+                session.appliedModel = targetModel
+            }
+            is OpenCodeSession -> {
+                if (personaChanged) applyOpenCodeAgent(s)
+                session.b.teamAgent = openCodeAgentId(s.sessionId)
+                val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.OPENCODE, session.b.resolvedDefaultModel()) }
+                if (targetModel.isNotBlank() && (session.appliedModel != targetModel || session.b.selectedModelId.value != targetModel)) {
+                    session.b.selectModel(targetModel)
+                }
+                session.appliedModel = targetModel
+            }
+            is DshSession -> {
+                val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.DSH, session.b.resolvedDefaultModel()) }
+                if (targetModel.isNotBlank() && (session.appliedModel != targetModel || session.b.selectedModelId.value != targetModel)) {
+                    session.b.selectModel(targetModel)
+                }
+                if (s.effort.isNotBlank() && (session.appliedEffort != s.effort || session.b.effort.value != s.effort)) {
+                    session.b.selectEffort(s.effort)
+                }
+                session.appliedModel = targetModel
+            }
+            is AgySession -> {
+                val chosen = s.model.ifBlank { vm.agyBackend.selectedModelId.value }
+                if (session.appliedModel != chosen) {
+                    session.updateModelEnum(AgyHubClient.resolveModelEnum(chosen))
+                    vm.agyBackend.rememberChatModel(session.currentNativeId, chosen)
+                }
+                session.appliedModel = chosen
+            }
+        }
+        session.appliedEffort = s.effort
+        session.appliedPersonaKey = s.personaKey
+    }
+
+    /** Resolves "Agent's default" using the main already-loaded backend when a newly created headless backend hasn't loaded models yet. */
+    private fun defaultModelFor(agent: AgentKind, localFallback: String): String = when (agent) {
+        AgentKind.OPENCODE -> vm.openCodeBackend.resolvedDefaultModel().ifBlank { localFallback }
+        AgentKind.CODEX -> vm.codexBackend.resolvedDefaultModel().ifBlank { localFallback }
+        AgentKind.DSH -> vm.dshBackend.resolvedDefaultModel().ifBlank { localFallback }
+        AgentKind.AGY -> vm.agyBackend.selectedModelId.value.ifBlank { localFallback }
+        AgentKind.CLAUDE -> "default"
+        AgentKind.LOCAL -> localFallback
     }
 
     /** Agents that only get the persona as a hidden block in the message (no system prompt of their own). */

@@ -218,14 +218,15 @@ private fun AdbSection(cardBg: Color, cardBorder: BorderStroke) {
                 val pairingActive = state.pairing !is Pairing.Idle && state.pairing !is Pairing.Paired
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (pairingActive) {
-                        OutlinedButton(onClick = { AdbConnectManager.stopPairing(context) }) { Text(L.common.stop) }
+                        OutlinedButton(onClick = { AdbConnectManager.stopPairing() }) { Text(L.common.stop) }
                         Button(onClick = { AdbConnectManager.openWirelessDebuggingSettings(context) }) { Text(L.settings.adbConnect.openWirelessDebugging) }
                     } else {
                         Button(
                             enabled = installed && wirelessReady,
                             onClick = {
-                                AdbConnectManager.startPairing(context)
-                                AdbConnectManager.openWirelessDebuggingSettings(context)
+                                if (AdbConnectManager.startPairing(context)) {
+                                    AdbConnectManager.openWirelessDebuggingSettings(context)
+                                }
                             }
                         ) { Text(if (state.pairedOnce) L.settings.adbConnect.pairAgain else L.settings.adbConnect.startPairing) }
                     }
@@ -597,7 +598,6 @@ private fun PairingStatus(pairing: Pairing, host: String) {
 
 @Composable
 private fun ManualPairing(enabled: Boolean) {
-    val context = LocalContext.current
     var open by remember { mutableStateOf(false) }
     var port by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
@@ -618,7 +618,7 @@ private fun ManualPairing(enabled: Boolean) {
     }
     Button(
         enabled = enabled && port.isNotEmpty() && code.length == 6,
-        onClick = { AdbConnectManager.pairManually(context, port.toInt(), code) }
+        onClick = { AdbConnectManager.pairManually(port.toInt(), code) }
     ) { Text(L.settings.adbConnect.pair) }
 }
 

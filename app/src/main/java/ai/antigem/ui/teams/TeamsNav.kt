@@ -17,10 +17,31 @@ object TeamsNav {
     /** A member page to show when the Teams page opens (consumed by the page). */
     val member: StateFlow<String?> = _member.asStateFlow()
 
+    private val _editMember = MutableStateFlow<String?>(null)
+    /** A member editor to open directly when the Teams page opens (consumed by the page). */
+    val editMember: StateFlow<String?> = _editMember.asStateFlow()
+
+    private val _mainChatId = MutableStateFlow<String?>(null)
+    /** A group or team chat currently shown directly inside the main ChatScreen (null = normal chat). */
+    val mainChatId: StateFlow<String?> = _mainChatId.asStateFlow()
+
     fun open(memberId: String? = null) {
         _member.value = memberId
         _pageWanted.value = true
     }
+
+    fun openEdit(memberId: String) {
+        _editMember.value = memberId
+        _pageWanted.value = true
+    }
+
+    fun editMemberShown() { _editMember.value = null }
+
+    fun openChatInMain(chatId: String) {
+        _mainChatId.value = chatId
+    }
+
+    fun closeMainChat() { _mainChatId.value = null }
 
     fun pageShown() { _pageWanted.value = false }
 
@@ -72,7 +93,13 @@ object TeamsNav {
      * the member's new DM topic (the Team core runs it and opens the real chat). The caller shows the chat page.
      */
     suspend fun startChatWith(vm: ChatViewModel, m: Member): Boolean {
-        val before = vm.currentConversation.value?.id
+        closeMainChat()
+        val cur = vm.currentConversation.value
+        if (cur != null && cur.agent == m.agentKind && vm.messages.value.isEmpty() && TeamCore.sessionIdOfNative(cur.id) == null) {
+            TeamCore.linkEmptyChat(cur.id, m.id)
+            return true
+        }
+        val before = cur?.id
         vm.startNewChat(m.agentKind)
         val conv = withTimeoutOrNull(4_000L) {
             vm.currentConversation.first { it != null && it.id != before && it.agent == m.agentKind }

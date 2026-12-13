@@ -11,7 +11,7 @@ import ai.antigem.ui.components.AppToastHelper
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -185,7 +185,7 @@ internal fun LinuxSetupStep(
     var lastMirror by rememberSaveable { mutableStateOf<RootfsMirror?>(null) }
     var showChrootSetup by remember { mutableStateOf(false) }
 
-    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    val zipPicker = rememberFilePickerLauncher(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
             zipUri = uri.toString()
             source = SourceKind.ZIP

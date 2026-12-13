@@ -2,6 +2,8 @@ package ai.antigem.data.agent.claude
 
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.data.remote.AgyBridgeService
+import ai.antigem.data.remote.McpDeviceId
+import ai.antigem.i18n.L
 import ai.antigem.ui.chat.ChatPerf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -280,6 +282,24 @@ class ClaudeBridgeClient(
         get("/mcp" + (cwd?.let { "?cwd=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: ""))
 
     suspend fun addMcpServer(req: ClaudeMcpAddRequest): Result<ClaudeCommandOutput> = post("/mcp", ClaudeJson.encodeToString(req))
+
+    internal suspend fun updateMcpDeviceId(req: ClaudeMcpAddRequest, deviceId: String): Result<Unit> = runCatching {
+        check(McpDeviceId.isAppEndpoint(req.url)) { L.settings.mcpDeviceId.serverChanged }
+        val body = buildJsonObject {
+            put("name", req.name)
+            put("scope", req.scope)
+            put("cwd", req.cwd)
+            put("url", req.url)
+            put("deviceId", deviceId)
+        }
+        val response = post<ClaudeCommandOutput>("/mcp/device-id", body.toString()).getOrThrow()
+        check(response.success) {
+            when (response.error) {
+                "unknown claude endpoint" -> L.settings.mcpDeviceId.updateBridge
+                else -> response.error ?: L.settings.mcpDeviceId.serverChanged
+            }
+        }
+    }
 
     suspend fun removeMcpServer(name: String, scope: String?, cwd: String?): Result<ClaudeCommandOutput> {
         val q = buildString {

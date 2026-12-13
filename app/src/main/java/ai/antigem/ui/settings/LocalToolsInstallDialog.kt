@@ -1,7 +1,7 @@
 package ai.antigem.ui.settings
 
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -97,7 +97,7 @@ fun LocalToolsInstallDialog(
     var directUrlText by remember { mutableStateOf("") }
     var selectedFileUri by remember { mutableStateOf<Uri?>(null) }
 
-    val zipPickerLauncher = rememberLauncherForActivityResult(
+    val zipPickerLauncher = rememberFilePickerLauncher(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {

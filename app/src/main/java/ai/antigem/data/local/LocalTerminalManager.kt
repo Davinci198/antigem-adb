@@ -96,7 +96,9 @@ class LocalPtySession(
     /** False for one-off runs (the Run panel): they show their own status, so no "Press Enter to close tab" line. */
     val showExitNotice: Boolean = true,
     /** Arguments for /system/bin/sh as they are (the Ubuntu chroot's bridge-log view); null: the normal shell. */
-    val rawShellArgs: Array<String>? = null
+    val rawShellArgs: Array<String>? = null,
+    /** The runtime already prepared off the main thread for this session, if any. */
+    preparedForChroot: Boolean? = null
 ) : TerminalSessionClient {
     private val TAG = "AntiGemTerminal"
 
@@ -145,13 +147,26 @@ class LocalPtySession(
     private var lastInfoRequestTime = 0L
     private var debouncedInfoJob: Job? = null
 
+    companion object {
+        internal fun prepareRuntime(context: Context, termux: Boolean) {
+            LocalEnvironmentManager.ensureZshDefaults(context)
+            if (!termux) return
+            LocalEnvironmentManager.ensureGlibcEnvironment(context)
+            LocalEnvironmentManager.ensureClaudeWrapper(context)
+            LocalEnvironmentManager.ensureOpenCodeWrapper(context)
+            ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context)
+            LocalEnvironmentManager.ensureTermuxApiDispatcher(context)
+            TermuxRelocation.ensurePackageHooks(context)
+        }
+    }
+
     init {
         Log.d(
             TAG,
             "[$id] Initializing session: name=$name, isSsh=$isSsh, winIdx=$tmuxWindowIndex, paneId=$initialPaneId, dir=$workingDirectory"
         )
-        // the local environment's zsh: Bangla/Hindi marks drawn joined, not as <09cd> (both the direct shell and tmux)
-        LocalEnvironmentManager.ensureZshDefaults(context)
+        val isChroot = !isSsh && (rawShellArgs != null || ai.antigem.data.local.chroot.ChrootManager.isActive(context))
+        if (isSsh || preparedForChroot != isChroot) prepareRuntime(context, termux = !isSsh && !isChroot)
         if (isSsh) {
             val safeCwd = context.filesDir.absolutePath
             val dummyBinary = when {
@@ -175,8 +190,6 @@ class LocalPtySession(
         } else {
             val safeCols = if (ptyCols > 0) ptyCols else if (LocalTerminalManager.lastKnownCols > 0) LocalTerminalManager.lastKnownCols else 80
             val safeRows = if (ptyRows > 0) ptyRows else if (LocalTerminalManager.lastKnownRows > 0) LocalTerminalManager.lastKnownRows else 24
-
-            val isChroot = rawShellArgs != null || ai.antigem.data.local.chroot.ChrootManager.isActive(context)
 
             if (isChroot) {
                 // the Ubuntu chroot: su runs chrootctl, which enters the chroot as its user (see ChrootManager)
@@ -216,13 +229,6 @@ class LocalPtySession(
                 val lib = LocalEnvironmentManager.getLibDir(context)
                 val home = LocalEnvironmentManager.getHomeDir(context)
                 val tmp = LocalEnvironmentManager.getTmpDir(context)
-
-                LocalEnvironmentManager.ensureGlibcEnvironment(context)
-                LocalEnvironmentManager.ensureClaudeWrapper(context)
-                LocalEnvironmentManager.ensureOpenCodeWrapper(context)
-                ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context)
-                LocalEnvironmentManager.ensureTermuxApiDispatcher(context)
-                TermuxRelocation.ensurePackageHooks(context)
 
                 val loginShellBinaries = arrayOf("login", "bash", "zsh", "fish", "sh")
 

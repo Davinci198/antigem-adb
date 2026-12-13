@@ -50,8 +50,8 @@ object TeamTurns {
         c.askGlobalToolsOnce(m.agentKind)
         var old = when {
             newTopic -> null
-            topicId != null -> c.db.session(topicId)?.takeIf { !it.archived }
-            else -> c.db.sessions(m.id).firstOrNull { it.place == Place.DM }
+            topicId != null -> c.db.session(topicId)?.takeIf { !it.archived && it.agent == m.agentKind }
+            else -> c.db.sessions(m.id).firstOrNull { it.place == Place.DM && it.agent == m.agentKind }
         }
         // a fresh start: the old topic is summarized into the first turn of a new session
         var carry: String? = null
@@ -88,7 +88,8 @@ object TeamTurns {
             c.refreshHidden()
         } else {
             row = old
-            session = c.live[sessionId] ?: c.engine.attach(m.agentKind, old.nativeChatId, setup)
+            session = c.live[sessionId]?.takeIf { it.agent == m.agentKind } ?: c.engine.attach(m.agentKind, old.nativeChatId, setup)
+            c.engine.sync(session, setup, row.setupHash)
         }
         c.live[sessionId] = session
         // "no, that's wrong…": recorded, and handed over with the nudge in this very turn (docs/teams/05-growth.md)
@@ -107,9 +108,12 @@ object TeamTurns {
         val msgs = runCatching { session.messages() }.getOrDefault(emptyList())
         c.afterTurn(m.id, out.status == "done" && out.text.isNotBlank(), out.error)
         c.countTurn(m.id, userWork = extraNotes == null)
-        afterTurn(m, row, setup, if (extraNotes != null) "(a colleague's answer came back: ${extraNotes.take(100)})" else text,
+        val finalNativeId = session.currentNativeId
+        val updatedRow = if (finalNativeId != row.nativeChatId) row.copy(nativeChatId = finalNativeId) else row
+        afterTurn(m, updatedRow, setup, if (extraNotes != null) "(a colleague's answer came back: ${extraNotes.take(100)})" else text,
             out.status, out.text, out.error, out.endedAt, msgs)
-        TurnReply(out.status, out.text, out.error, sessionId, session.nativeId, out.endedAt - out.startedAt)
+        if (finalNativeId != row.nativeChatId) c.refreshHidden()
+        TurnReply(out.status, out.text, out.error, sessionId, finalNativeId, out.endedAt - out.startedAt)
     }
 
     /** A colleague answered what [m] asked from its DM [row]: the member continues there (the user sees it). */
@@ -218,6 +222,7 @@ object TeamTurns {
         }
         val row = c.db.sessionByNative(chatId) ?: return text
         val m = c.member(row.memberId) ?: return text
+        if (row.agent != m.agentKind) return text
         val h = MemberHealth.check(c.vm, m)
         val card = FreshChats.cardFor(c.files.readCompany(), m, h.model)
         val idle = System.currentTimeMillis() - (if (row.lastTurnAt > 0) row.lastTurnAt else row.createdAt)

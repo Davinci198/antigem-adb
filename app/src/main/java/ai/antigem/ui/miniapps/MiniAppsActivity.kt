@@ -2,8 +2,10 @@ package ai.antigem.ui.miniapps
 
 import android.os.Bundle
 import ai.antigem.SafeComponentActivity
+import ai.antigem.ui.components.registerFilePickerLauncher
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -84,7 +86,11 @@ class MiniAppsActivity : SafeComponentActivity() {
     /** The key dialog to open (from [keyIntent]). */
     internal var openKey by androidx.compose.runtime.mutableStateOf<String?>(null)
     private var pickCallback: ((android.net.Uri?) -> Unit)? = null
-    private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> pickCallback?.invoke(uri); pickCallback = null }
+    private val picker = registerFilePickerLauncher(ActivityResultContracts.GetContent()) { uri ->
+        val onPicked = pickCallback
+        pickCallback = null
+        onPicked?.invoke(uri)
+    }
     internal fun pickFile(onPicked: (android.net.Uri?) -> Unit) { pickCallback = onPicked; picker.launch("*/*") }
 
     override fun onNewIntent(intent: android.content.Intent) {

@@ -5,7 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -202,10 +202,10 @@ fun LanguageScreen(onOpenTexts: (String) -> Unit) {
         }
     }
 
-    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+    val saveLauncher = rememberFilePickerLauncher(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val id = exportId
         exportId = null
-        if (uri == null || id == null) return@rememberLauncherForActivityResult
+        if (uri == null || id == null) return@rememberFilePickerLauncher
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
@@ -216,8 +216,8 @@ fun LanguageScreen(onOpenTexts: (String) -> Unit) {
             toast(context, if (ok) L.settings.language.savedToFile else L.settings.language.couldNotSave)
         }
     }
-    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val openLauncher = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         scope.launch {
             val text = withContext(Dispatchers.IO) {
                 runCatching { context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } }.getOrNull()

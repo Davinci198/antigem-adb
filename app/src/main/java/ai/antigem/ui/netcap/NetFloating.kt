@@ -572,7 +572,7 @@ object NetFloating : LifecycleOwner, SavedStateRegistryOwner {
                         if (st.capture.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                         if (st.capture.paused) L.netcap.ui.resume else L.common.pause, AppColors.primary
                     ) { scope.launch { netTry { NetStore.pauseCapture(!st.capture.paused) } } }
-                    PanelAction(Icons.Filled.Stop, L.common.stop, AppColors.danger) { NetcapVpnService.stop(context) }
+                    PanelAction(Icons.Filled.Stop, L.common.stop, AppColors.danger) { NetcapVpnService.stop() }
                     PanelAction(Icons.Outlined.DeleteSweep, L.common.clear, AppColors.textSecondary) {
                         scope.launch {
                             netTry { NetStore.clearAll() }?.let { android.widget.Toast.makeText(context, L.netcap.ui.cleared, android.widget.Toast.LENGTH_SHORT).show() }

@@ -59,6 +59,7 @@ import androidx.compose.ui.window.Dialog
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import ai.antigem.data.agent.claude.ClaudeCliStatus
+import ai.antigem.data.agent.codex.CodexAccount
 import ai.antigem.data.remote.AgyHubClient
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.ui.components.accent
@@ -222,7 +223,7 @@ fun AccountsDialog(
     openCodeFacts: List<String> = emptyList(),
     onOpenCodeSettings: () -> Unit = {},
     codex: AgentStatusEntry? = null,
-    codexEmail: String? = null,
+    codexAccount: CodexAccount? = null,
     /** Plan, version, usage. */
     codexFacts: List<String> = emptyList(),
     onCodexSignOut: () -> Unit = {},
@@ -300,17 +301,22 @@ fun AccountsDialog(
 
                 claude?.let { entry ->
                     val auth = claudeStatus?.auth
+                    val signedIn = entry.isReady && auth?.loggedIn == true
                     AccountSection(
                         entry = entry,
                         avatar = { AccountAvatar(AgentKind.CLAUDE, entry, auth?.email?.firstOrNull(), size = 44.dp) },
                         title = AgentKind.CLAUDE.label(),
-                        subtitle = if (entry.isReady) auth?.email else null,
-                        facts = if (entry.isReady) listOfNotNull(
-                            auth?.subscriptionType?.let { claudePlanLabel(it) },
+                        subtitle = when {
+                            signedIn -> auth.email
+                            entry.isReady -> L.common.apiConfigured
+                            else -> null
+                        },
+                        facts = listOfNotNull(
+                            auth?.subscriptionType?.takeIf { signedIn }?.let { claudePlanLabel(it) },
                             claudeStatus?.version?.substringBefore(" ")?.let { "CLI $it" }
-                        ) else listOfNotNull(claudeStatus?.version?.substringBefore(" ")?.let { "CLI $it" })
+                        )
                     ) {
-                        if (entry.isReady) {
+                        if (signedIn) {
                             SectionButton(L.common.signOut, Icons.AutoMirrored.Outlined.Logout, danger = true) { confirmSignOut = AgentKind.CLAUDE }
                         } else {
                             entry.action?.let {
@@ -334,7 +340,7 @@ fun AccountsDialog(
 
                 codex?.let { entry ->
                     if (agy != null || claude != null || openCode != null) Spacer(Modifier.height(12.dp))
-                    CodexAccountSection(entry, codexEmail, codexFacts, { confirmSignOut = AgentKind.CODEX }, onCodexSettings, onDismiss)
+                    CodexAccountSection(entry, codexAccount, codexFacts, { confirmSignOut = AgentKind.CODEX }, onCodexSettings, onDismiss)
                 }
 
                 dsh?.let { entry ->
@@ -366,7 +372,7 @@ fun AccountsDialog(
             account = when (agent) {
                 AgentKind.AGY -> agyAuth.email
                 AgentKind.CLAUDE -> claudeStatus?.auth?.email
-                AgentKind.CODEX -> codexEmail
+                AgentKind.CODEX -> codexAccount?.email
                 else -> null
             },
             onConfirm = {
@@ -385,7 +391,7 @@ fun AccountsDialog(
 @Composable
 private fun CodexAccountSection(
     entry: AgentStatusEntry,
-    email: String?,
+    account: CodexAccount?,
     facts: List<String>,
     onSignOut: () -> Unit,
     onSettings: () -> Unit,
@@ -393,12 +399,17 @@ private fun CodexAccountSection(
 ) {
     AccountSection(
         entry = entry,
-        avatar = { AccountAvatar(AgentKind.CODEX, entry, email?.firstOrNull(), size = 44.dp) },
+        avatar = { AccountAvatar(AgentKind.CODEX, entry, account?.email?.firstOrNull(), size = 44.dp) },
         title = AgentKind.CODEX.label(),
-        subtitle = if (entry.isReady) email else null,
-        facts = facts
+        subtitle = when {
+            !entry.isReady -> null
+            account == null -> entry.detail
+            account.isApiKey -> L.codex.settings.openaiApiKey
+            else -> account.email
+        },
+        facts = if (entry.isReady && account == null) emptyList() else facts
     ) {
-        if (entry.isReady) {
+        if (entry.isReady && account != null) {
             SectionButton(L.common.signOut, Icons.AutoMirrored.Outlined.Logout, danger = true) { onSignOut() }
         } else {
             entry.action?.let {

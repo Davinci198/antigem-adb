@@ -1,6 +1,8 @@
 package ai.antigem.data.remote
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -10,27 +12,26 @@ import java.security.SecureRandom
  *
  *  - An install that existed before this key keeps its old value (the phone's ANDROID_ID), so the MCP servers already
  *    added to the agents keep working. A new install gets a random key.
- *  - [rotate] makes a new random key. MCP servers added with the old one are not changed: they stop working until the
- *    user adds them again from the presets.
+ *  - [rotate] makes a new random key. Edit and save MCP servers added with the old key to update their headers.
  */
 object LocalServerAuth {
 
     private const val PREFS = "local_server_auth"
     private const val KEY = "key"
 
-    @Volatile
-    private var cached: String? = null
+    private val cached = MutableStateFlow<String?>(null)
+    internal val currentKey = cached.asStateFlow()
 
     fun key(context: Context): String {
-        cached?.let { return it }
+        cached.value?.let { return it }
         synchronized(this) {
-            cached?.let { return it }
+            cached.value?.let { return it }
             val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val key = prefs.getString(KEY, null)?.takeIf { it.isNotBlank() } ?: run {
                 val legacy = if (isFreshInstall(context)) "" else androidId(context)
                 legacy.takeIf { it.length > 5 } ?: randomKey()
             }.also { prefs.edit().putString(KEY, it).commit() }
-            cached = key
+            cached.value = key
             return key
         }
     }
@@ -39,7 +40,7 @@ object LocalServerAuth {
     fun rotate(context: Context): String = synchronized(this) {
         val key = randomKey()
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, key).commit()
-        cached = key
+        cached.value = key
         key
     }
 

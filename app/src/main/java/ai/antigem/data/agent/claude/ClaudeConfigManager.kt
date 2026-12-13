@@ -257,6 +257,9 @@ class ClaudeConfigManager(
         scope.launch { loadMcpNow(cwd) }
     }
 
+    internal suspend fun updateMcpDeviceId(req: ClaudeMcpAddRequest, deviceId: String): Result<Unit> =
+        client.updateMcpDeviceId(req, deviceId).onSuccess { loadMcp(req.cwd.ifBlank { null }) }
+
     fun addMcp(req: ClaudeMcpAddRequest, cwd: String?) {
         scope.launch {
             _mcpAddError.value = null

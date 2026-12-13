@@ -235,9 +235,22 @@ class OpenCodeChatBackend(
     private var eventsJob: Job? = null
     private var emitJob: Job? = null
     private var refreshJob: Job? = null
+    @Volatile private var modelsJob: Job? = null
+    private val modelsRefreshSeq = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var agentsJob: Job? = null
     private var connected = false
     private val activeTurns = HashMap<String, ActiveTurn>()
     private var watchdogJob: Job? = null
+
+    private data class ModelChoice(val modelId: String, val variant: String?, val seq: Long)
+    private val modelSyncLock = Any()
+    /** Latest model/variant chosen locally for a session, kept until confirmed by the server. */
+    private val pendingModels = HashMap<String, ModelChoice>()
+    /** Model/variant last confirmed on the OpenCode server for a session. */
+    private val syncedModels = HashMap<String, ModelChoice>()
+    /** In-flight `POST /session/{id}/model` request per session, awaited before `/prompt` or `/command`. */
+    private val pendingModelJobs = HashMap<String, Job>()
+    private var modelChangeSeq = 0L
 
     internal class ActiveTurn(val startedAt: Long, private var selectedModelId: String?) {
         var lastActivityAt = startedAt
@@ -327,6 +340,8 @@ class OpenCodeChatBackend(
                     backendScope.launch(worker) {
                         connected = true
                         if (_state.value != OpenCodeState.READY) refreshStatus()
+                        if ((_allModels.value.isEmpty() || _modelsError.value != null) && modelsJob?.isActive != true) refreshModels()
+                        if (_agents.value.isEmpty() && agentsJob?.isActive != true) refreshAgents()
                         resync()
                     }
                 },
@@ -347,8 +362,16 @@ class OpenCodeChatBackend(
     fun stop() {
         loopJob?.cancel(); loopJob = null
         eventsJob?.cancel(); eventsJob = null
+        modelsJob?.cancel(); modelsJob = null
+        agentsJob?.cancel(); agentsJob = null
         detach()
         _conversations.value = emptyList()
+        synchronized(modelSyncLock) {
+            pendingModelJobs.values.forEach { it.cancel() }
+            pendingModelJobs.clear()
+            pendingModels.clear()
+            syncedModels.clear()
+        }
         backendScope.launch(worker) {
             localConversations.clear()
             activeTurns.clear()
@@ -389,6 +412,8 @@ class OpenCodeChatBackend(
     override fun onAppForegrounded() {
         backendScope.launch {
             if (_state.value != OpenCodeState.READY) refreshStatus()
+            if ((_allModels.value.isEmpty() || _modelsError.value != null) && modelsJob?.isActive != true) refreshModels()
+            if (_agents.value.isEmpty() && agentsJob?.isActive != true) refreshAgents()
             refreshSessions()
             backendScope.launch(worker) { attachedId?.takeIf { it in created }?.let { reload(it, latestOnly = true) } }
         }
@@ -490,67 +515,88 @@ class OpenCodeChatBackend(
 
     // ------------------------------------------------------------------ models, agents, sessions
 
-    fun refreshModels() {
-        backendScope.launch {
+    fun refreshModels(delayMs: Long = 0L) {
+        val seq = modelsRefreshSeq.incrementAndGet()
+        modelsJob?.cancel()
+        modelsJob = backendScope.launch {
             _isRefreshingModels.value = true
             try {
-                client.get("/integration").getOrNull().obj().a("data")?.let { list ->
-                    _connectedProviders.value = list.mapNotNull { it.obj() }
-                        .filter { it.a("connections").orEmpty().isNotEmpty() }
-                        .map { it.str("name") ?: it.str("id").orEmpty() }
-                }
-                client.customProviders().getOrNull()?.let { list ->
-                    customProviderTimeouts = list.filter { it.timeout_sec > 0 }.associate { it.id to it.timeout_sec }
-                }
-                val providerNames = client.get("/provider").getOrNull().obj().a("data").orEmpty()
-                    .mapNotNull { p -> p.obj()?.let { OpenCodeProviderInfo(it.str("id") ?: return@mapNotNull null, it.str("name") ?: it.str("id")!!) } }
-                _providers.value = providerNames
-                val names = providerNames.associate { it.id to it.name }
-                val default = client.get("/model/default").getOrNull().obj().o("data")
-                val defaultId = default?.let { "${it.str("providerID")}/${it.str("id")}" }
-                client.get("/model")
-                    .onSuccess { res ->
-                        val list = res.obj().a("data").orEmpty().mapNotNull { it.obj() }
-                            .filter { (it.str("type") ?: "chat") == "chat" && it.bool("enabled") != false && it.str("status") != "deprecated" }
-                            .map { m ->
-                                val provider = m.str("providerID").orEmpty()
-                                val id = "$provider/${m.str("id")}"
-                                val free = m.a("cost").orEmpty().firstOrNull().obj()?.let { c -> (c.dbl("input") ?: 1.0) == 0.0 && (c.dbl("output") ?: 1.0) == 0.0 } == true
-                                AiModel(
-                                    id = id,
-                                    displayName = m.str("name") ?: m.str("id").orEmpty(),
-                                    description = buildString {
-                                        append(names[provider] ?: provider)
-                                        m.o("limit").long("context")?.takeIf { it > 0 }?.let { append(L.agent.openCodeChatBackend.valueKContext(it / 1000)) }
-                                        if (free) append(L.agent.openCodeChatBackend.free)
-                                    },
-                                    isDefault = id == defaultId,
-                                    key = id,
-                                    baseName = names[provider] ?: provider,
-                                    supportsThinking = m.o("capabilities").bool("reasoning") == true || m.o("compatibility").str("reasoningField") != null || m.a("variants").orEmpty().isNotEmpty(),
-                                    // OpenCode does not pass images to a model whose input lacks "image" (it tells the model it cannot read them)
-                                    supportsImages = m.o("capabilities").a("input")?.let { input ->
-                                        input.any { (it as? JsonPrimitive)?.content?.startsWith("image") == true }
-                                    }
-                                )
-                            }
-                            .sortedWith(compareBy({ !it.isDefault }, { it.baseName.lowercase() }, { it.displayName.lowercase() }))
+                if (delayMs > 0L) delay(delayMs)
+                for (attempt in 0 until 4) {
+                    if (modelsRefreshSeq.get() != seq) return@launch
+                    client.get("/integration").getOrNull().obj().a("data")?.let { list ->
+                        _connectedProviders.value = list.mapNotNull { it.obj() }
+                            .filter { it.a("connections").orEmpty().isNotEmpty() }
+                            .map { it.str("name") ?: it.str("id").orEmpty() }
+                    }
+                    client.customProviders().getOrNull()?.let { list ->
+                        customProviderTimeouts = list.filter { it.timeout_sec > 0 }.associate { it.id to it.timeout_sec }
+                    }
+                    val providerNames = client.get("/provider").getOrNull().obj().a("data").orEmpty()
+                        .mapNotNull { p -> p.obj()?.let { OpenCodeProviderInfo(it.str("id") ?: return@mapNotNull null, it.str("name") ?: it.str("id")!!) } }
+                    if (providerNames.isNotEmpty() || attempt == 3) _providers.value = providerNames
+                    val names = providerNames.associate { it.id to it.name }
+                    val default = client.get("/model/default").getOrNull().obj().o("data")
+                    val defaultId = default?.let { "${it.str("providerID")}/${it.str("id")}" }
+                    val modelRes = client.get("/model")
+                    if (modelsRefreshSeq.get() != seq) return@launch
+                    val res = modelRes.getOrNull()
+                    val list = res?.obj()?.a("data").orEmpty().mapNotNull { it.obj() }
+                        .filter { (it.str("type") ?: "chat") == "chat" && it.bool("enabled") != false && it.str("status") != "deprecated" }
+                        .map { m ->
+                            val provider = m.str("providerID").orEmpty()
+                            val id = "$provider/${m.str("id")}"
+                            val free = m.a("cost").orEmpty().firstOrNull().obj()?.let { c -> (c.dbl("input") ?: 1.0) == 0.0 && (c.dbl("output") ?: 1.0) == 0.0 } == true
+                            AiModel(
+                                id = id,
+                                displayName = m.str("name") ?: m.str("id").orEmpty(),
+                                description = buildString {
+                                    append(names[provider] ?: provider)
+                                    m.o("limit").long("context")?.takeIf { it > 0 }?.let { append(L.agent.openCodeChatBackend.valueKContext(it / 1000)) }
+                                    if (free) append(L.agent.openCodeChatBackend.free)
+                                },
+                                isDefault = id == defaultId,
+                                key = id,
+                                baseName = names[provider] ?: provider,
+                                supportsThinking = m.o("capabilities").bool("reasoning") == true || m.o("compatibility").str("reasoningField") != null || m.a("variants").orEmpty().isNotEmpty(),
+                                // OpenCode does not pass images to a model whose input lacks "image" (it tells the model it cannot read them)
+                                supportsImages = m.o("capabilities").a("input")?.let { input ->
+                                    input.any { (it as? JsonPrimitive)?.content?.startsWith("image") == true }
+                                }
+                            )
+                        }
+                        .sortedWith(compareBy({ !it.isDefault }, { it.baseName.lowercase() }, { it.displayName.lowercase() }))
+                    // OpenCode answers /api/info before its providers and models finish booting; retry briefly on empty or transient failure.
+                    if ((res == null || list.isEmpty()) && attempt < 3) {
+                        delay(1_500)
+                        continue
+                    }
+                    if (res != null) {
                         _modelVariants.value = res.obj().a("data").orEmpty().mapNotNull { it.obj() }.associate { m ->
                             "${m.str("providerID").orEmpty()}/${m.str("id")}" to m.a("variants").orEmpty().mapNotNull { v -> v.obj().str("id") }
                         }.filterValues { it.isNotEmpty() }
                         _allModels.value = list
                         defaultModelId = defaultId
                         publishModels()
+                    } else {
+                        _modelsError.value = modelRes.exceptionOrNull()?.message
                     }
-                    .onFailure { _modelsError.value = it.message }
+                    break
+                }
             } finally {
-                _isRefreshingModels.value = false
+                if (modelsRefreshSeq.get() == seq) _isRefreshingModels.value = false
             }
         }
     }
 
     /** The provider id of a "provider/model" id. */
     fun providerOf(modelId: String): String = modelId.substringBefore('/')
+
+    /** The model OpenCode uses when no explicit model is chosen (server default, else saved preference). */
+    fun resolvedDefaultModel(): String =
+        defaultModelId?.takeIf { it.isNotBlank() }
+            ?: prefs.model.value.takeIf { it.isNotBlank() }
+            ?: _availableModels.value.firstOrNull()?.id.orEmpty()
 
     fun isModelVisible(modelId: String): Boolean =
         providerOf(modelId) !in prefs.hiddenProviders.value && modelId !in prefs.hiddenModels.value
@@ -601,8 +647,10 @@ class OpenCodeChatBackend(
 
     private fun createdSnapshot(): Set<String> = synchronized(created) { created.toSet() }
 
-    fun refreshAgents() {
-        backendScope.launch {
+    fun refreshAgents(delayMs: Long = 0L) {
+        agentsJob?.cancel()
+        agentsJob = backendScope.launch {
+            if (delayMs > 0L) delay(delayMs)
             client.get("/agent").onSuccess { res ->
                 _agents.value = res.obj().a("data").orEmpty().mapNotNull { it.obj() }
                     .filter { it.bool("hidden") != true && it.str("mode") != "subagent" }
@@ -685,6 +733,8 @@ class OpenCodeChatBackend(
             attachTranscript(id)
             emitNow()
         }
+        if ((_allModels.value.isEmpty() || _modelsError.value != null) && modelsJob?.isActive != true) refreshModels()
+        if (_agents.value.isEmpty() && agentsJob?.isActive != true) refreshAgents()
     }
 
     /** The folder of the fresh chat (nothing sent yet). */
@@ -697,11 +747,19 @@ class OpenCodeChatBackend(
     override fun selectConversation(id: String) {
         val conv = _conversations.value.find { it.id == id }
             ?: Conversation(id = id, title = L.agent.openCodeChatBackend.opencodeChat, sessionId = id, agent = AgentKind.OPENCODE)
+        synchronized(created) { created.add(id) }
         store.currentConversation.value = conv
-        if (conv.modelId.isNotBlank()) _selectedModelId.value = conv.modelId
-        _variant.value = null
+        val pending = synchronized(modelSyncLock) { pendingModels[id] }
+        if (pending != null) {
+            _selectedModelId.value = pending.modelId
+            _variant.value = pending.variant
+        } else {
+            if (conv.modelId.isNotBlank()) _selectedModelId.value = conv.modelId
+            _variant.value = null
+        }
         _conversationError.value = null
         _isLoadingConversation.value = true
+        _isStreaming.value = conv.isRunning
         _pendingPermissions.value = emptyList()
         _notice.value = null
         _messages.value = emptyList()
@@ -715,6 +773,8 @@ class OpenCodeChatBackend(
             reload(id)
             if (attachmentVersion == attachment) _isLoadingConversation.value = false
         }
+        if ((_allModels.value.isEmpty() || _modelsError.value != null) && modelsJob?.isActive != true) refreshModels()
+        if (_agents.value.isEmpty() && agentsJob?.isActive != true) refreshAgents()
     }
 
     /**
@@ -728,6 +788,7 @@ class OpenCodeChatBackend(
     private suspend fun reload(id: String, latestOnly: Boolean = false) {
         val attachment = attachmentVersion
         val reloadStartedAt = System.nanoTime()
+        val modelSeqAtStart = synchronized(modelSyncLock) { modelChangeSeq }
         // what the messages don't depend on is asked at the same time as them, not one call after another (a chat that
         // is left meanwhile just drops the answers)
         val sessionInfoQ = backendScope.async(worker) { client.get("/session/$id").getOrNull().obj().o("data") }
@@ -807,9 +868,22 @@ class OpenCodeChatBackend(
                 f.o("metadata") ?: JsonObject(emptyMap())))
         }
         sessionInfo?.let { s ->
-            OpenCodeTranscript.modelRef(s.o("model"))?.let {
-                _selectedModelId.value = it
-                _variant.value = normalizeVariant(s.o("model").str("variant"))
+            OpenCodeTranscript.modelRef(s.o("model"))?.let { serverModel ->
+                val serverVariant = normalizeVariant(s.o("model").str("variant"))
+                // Only adopt the server's model if no local switch happened since reload started or is still unsynced.
+                val adoptServerModel = synchronized(modelSyncLock) {
+                    if (pendingModels[id] == null && modelChangeSeq == modelSeqAtStart) {
+                        val prev = syncedModels[id]
+                        if (prev == null || modelSeqAtStart >= prev.seq) {
+                            syncedModels[id] = ModelChoice(serverModel, serverVariant, modelSeqAtStart)
+                        }
+                        true
+                    } else false
+                }
+                if (adoptServerModel) {
+                    _selectedModelId.value = serverModel
+                    _variant.value = serverVariant
+                }
             }
             s.str("agent")?.let { _agent.value = it }
         }
@@ -900,9 +974,34 @@ class OpenCodeChatBackend(
                     return@launch
                 }
                 synchronized(created) { created.add(conv.id) }
+                if (updated.modelId.isNotBlank()) {
+                    val seq = synchronized(modelSyncLock) { modelChangeSeq }
+                    recordSyncedModel(conv.id, updated.modelId, variant, seq)
+                }
             } else {
                 running.add(conv.id)
                 publishConversations()
+                // Wait for any in-flight model switch and ensure OpenCode's session uses the picked model before prompting.
+                synchronized(modelSyncLock) { pendingModelJobs[conv.id] }?.join()
+                val wantedModel = updated.modelId
+                val syncSeq = synchronized(modelSyncLock) {
+                    val pending = pendingModels[conv.id]
+                    val synced = syncedModels[conv.id]
+                    val needsSync = wantedModel.isNotBlank() && (
+                        pending != null ||
+                        synced == null ||
+                        synced.modelId != wantedModel ||
+                        synced.variant != variant
+                    )
+                    if (needsSync) pending?.seq ?: ++modelChangeSeq else null
+                }
+                if (syncSeq != null && modelRefJson(wantedModel, variant) != null) {
+                    val switched = syncSessionModel(conv.id, wantedModel, variant, syncSeq)
+                    if (switched.isFailure) {
+                        fail(conv.id, msgId, pendingTurn, "Could not switch the model", switched.exceptionOrNull())
+                        return@launch
+                    }
+                }
             }
             // project checkpoint (when on): the files right before OpenCode gets the message
             if (busy) ai.antigem.data.checkpoint.ProjectCheckpoints.beforeTurnInBackground(AgentKind.OPENCODE, conv.id, updated.workspaceUri, msgId, text)
@@ -998,6 +1097,11 @@ class OpenCodeChatBackend(
                 localConversations.remove(id)
                 lastServerList = lastServerList.filter { it.id != id }
                 synchronized(created) { created.remove(id) }
+                synchronized(modelSyncLock) {
+                    pendingModelJobs.remove(id)?.cancel()
+                    pendingModels.remove(id)
+                    syncedModels.remove(id)
+                }
                 publishConversations()
             }
             if (store.currentConversation.value?.id == id) startNewChat()
@@ -1105,18 +1209,68 @@ class OpenCodeChatBackend(
 
     // ------------------------------------------------------------------ chat controls
 
+    private fun recordPendingModel(sessionId: String, modelId: String, variant: String?): Long =
+        synchronized(modelSyncLock) {
+            val seq = ++modelChangeSeq
+            pendingModels[sessionId] = ModelChoice(modelId, variant, seq)
+            pendingModelJobs.remove(sessionId)?.cancel()
+            seq
+        }
+
+    private fun recordSyncedModel(sessionId: String, modelId: String, variant: String?, seq: Long) =
+        synchronized(modelSyncLock) {
+            val prev = syncedModels[sessionId]
+            if (prev == null || seq >= prev.seq) {
+                syncedModels[sessionId] = ModelChoice(modelId, variant, seq)
+            }
+            val pending = pendingModels[sessionId]
+            if (pending != null && pending.seq <= seq && pending.modelId == modelId && pending.variant == variant) {
+                pendingModels.remove(sessionId)
+            }
+        }
+
+    private suspend fun syncSessionModel(sessionId: String, modelId: String, variant: String?, seq: Long): Result<Unit> {
+        val ref = modelRefJson(modelId, variant)
+            ?: return Result.failure(IllegalArgumentException("Not an OpenCode model id: $modelId"))
+        return client.post("/session/$sessionId/model", buildJsonObject { put("model", ref) }).map { }.onSuccess {
+            recordSyncedModel(sessionId, modelId, variant, seq)
+        }
+    }
+
+    private fun launchModelSync(sessionId: String, modelId: String, variant: String?, seq: Long, interruptActive: Boolean, errorPrefix: String) {
+        if (sessionId !in createdSnapshot()) return
+        if (modelRefJson(modelId, variant) == null) return
+        val job = backendScope.launch {
+            if (interruptActive) interrupt(sessionId)
+            syncSessionModel(sessionId, modelId, variant, seq)
+                .onFailure { _toasts.tryEmit("$errorPrefix: ${it.message}") }
+        }
+        synchronized(modelSyncLock) {
+            if (pendingModels[sessionId]?.seq == seq) pendingModelJobs[sessionId] = job
+        }
+        job.invokeOnCompletion {
+            synchronized(modelSyncLock) {
+                if (pendingModelJobs[sessionId] === job) pendingModelJobs.remove(sessionId)
+            }
+        }
+    }
+
     fun selectModel(modelId: String) {
+        val variant = rememberedVariant(modelId)
         _selectedModelId.value = modelId
-        _variant.value = rememberedVariant(modelId)
+        _variant.value = variant
         if (rememberChoices) prefs.setModel(modelId)
         val conv = store.currentConversation.value?.takeIf { it.agent == AgentKind.OPENCODE } ?: return
         store.currentConversation.value = conv.copy(modelId = modelId)
-        if (conv.id !in createdSnapshot()) return
-        val ref = modelRefJson(modelId, _variant.value) ?: return
-        backendScope.launch {
-            client.post("/session/${conv.id}/model", buildJsonObject { put("model", ref) })
-                .onFailure { _toasts.tryEmit("Could not switch the model: ${it.message}") }
-        }
+        val seq = recordPendingModel(conv.id, modelId, variant)
+        launchModelSync(
+            sessionId = conv.id,
+            modelId = modelId,
+            variant = variant,
+            seq = seq,
+            interruptActive = _isStreaming.value,
+            errorPrefix = "Could not switch the model"
+        )
     }
 
     /**
@@ -1128,12 +1282,15 @@ class OpenCodeChatBackend(
         _variant.value = variant
         if (rememberChoices) prefs.setVariant(modelId, variant)
         val conv = store.currentConversation.value?.takeIf { it.agent == AgentKind.OPENCODE } ?: return
-        if (conv.id !in createdSnapshot()) return
-        val ref = modelRefJson(modelId, variant) ?: return
-        backendScope.launch {
-            client.post("/session/${conv.id}/model", buildJsonObject { put("model", ref) })
-                .onFailure { _toasts.tryEmit("Could not change thinking: ${it.message}") }
-        }
+        val seq = recordPendingModel(conv.id, modelId, variant)
+        launchModelSync(
+            sessionId = conv.id,
+            modelId = modelId,
+            variant = variant,
+            seq = seq,
+            interruptActive = false,
+            errorPrefix = "Could not change thinking"
+        )
     }
 
     /** The level last picked for [modelId], while the model still has it. */
@@ -1147,8 +1304,9 @@ class OpenCodeChatBackend(
 
     /** Switches the model of any chat (open or not); applies to its next message. */
     suspend fun switchModelOf(sessionId: String, modelId: String): Result<Unit> {
-        val ref = modelRefJson(modelId, rememberedVariant(modelId)) ?: return Result.failure(IllegalArgumentException("Not an OpenCode model id: $modelId"))
-        return client.post("/session/$sessionId/model", buildJsonObject { put("model", ref) }).map { }
+        val variant = rememberedVariant(modelId)
+        val seq = recordPendingModel(sessionId, modelId, variant)
+        return syncSessionModel(sessionId, modelId, variant, seq)
     }
 
     fun selectAgent(agentId: String) {
@@ -1377,6 +1535,8 @@ class OpenCodeChatBackend(
         val sid = d.str("sessionID") ?: d.o("form").str("sessionID")
         when (type) {
             "server.connected" -> return
+            "provider.updated", "model.updated" -> refreshModels(delayMs = 200L)
+            "agent.updated" -> refreshAgents(delayMs = 200L)
             "skill.updated", "command.updated" -> refreshSlashCommands()
             "session.created", "session.forked", "session.archived", "session.unarchived", "session.moved" -> scheduleRefresh()
             "session.deleted" -> {
@@ -1440,9 +1600,22 @@ class OpenCodeChatBackend(
                 }
                 return
             }
-            "session.model.selected" -> OpenCodeTranscript.modelRef(d.o("model"))?.let {
-                _selectedModelId.value = it
-                _variant.value = normalizeVariant(d.o("model").str("variant"))
+            "session.model.selected" -> OpenCodeTranscript.modelRef(d.o("model"))?.let { model ->
+                val v = normalizeVariant(d.o("model").str("variant"))
+                val adopt = synchronized(modelSyncLock) {
+                    val pending = pendingModels[sid]
+                    if (pending == null || (pending.modelId == model && pending.variant == v)) {
+                        val seq = pending?.seq ?: modelChangeSeq
+                        val prev = syncedModels[sid]
+                        if (prev == null || seq >= prev.seq) syncedModels[sid] = ModelChoice(model, v, seq)
+                        if (pending != null) pendingModels.remove(sid)
+                        true
+                    } else false
+                }
+                if (adopt) {
+                    _selectedModelId.value = model
+                    _variant.value = v
+                }
             }
             "session.agent.selected" -> d.str("agent")?.let { _agent.value = it }
         }

@@ -378,7 +378,7 @@ private fun CaptureFab(modifier: Modifier = Modifier) {
         onClick = {
             if (busy) return@FloatingActionButton
             if (on) {
-                NetcapVpnService.stop(context)
+                NetcapVpnService.stop()
             } else {
                 val apps = NetcapManager.Prefs.lastApps(context)
                 when {

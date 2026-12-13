@@ -7,6 +7,7 @@ import android.Manifest
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -1079,10 +1080,10 @@ private fun JarvisAvatarSection(cardBg: Color, cardBorder: BorderStroke) {
     var busy by remember { mutableStateOf(false) }
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.GetContent()) { uri ->
         val slot = pickFor
         pickFor = null
-        if (uri == null || slot == null) return@rememberLauncherForActivityResult
+        if (uri == null || slot == null) return@rememberFilePickerLauncher
         busy = true
         scope.launch {
             val bmp = JarvisAvatar.decodeSource(context, uri)
@@ -1090,8 +1091,8 @@ private fun JarvisAvatarSection(cardBg: Color, cardBorder: BorderStroke) {
             if (bmp == null) toast(L.jarvis.settings.avatarCouldNotRead) else crop = slot to bmp
         }
     }
-    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val folderPicker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         busy = true
         scope.launch {
             val n = JarvisAvatar.importFolder(context, uri)

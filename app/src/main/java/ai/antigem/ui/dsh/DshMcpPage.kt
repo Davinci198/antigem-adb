@@ -58,7 +58,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,8 +65,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.antigem.data.agent.dsh.DshMcpServer
 import ai.antigem.data.rea.ReaManager
+import ai.antigem.data.remote.McpDeviceId
 import ai.antigem.i18n.L
+import ai.antigem.ui.settings.McpDeviceIdWarning
 import ai.antigem.ui.settings.SettingsSection
+import ai.antigem.ui.settings.currentMcpDeviceId
 import ai.antigem.ui.settings.search.searchableSetting
 import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
@@ -101,7 +103,8 @@ private data class DshMcpDraft(
     val env: String = "",
     val cwd: String = "",
     val disabled: Boolean = false,
-    val isNew: Boolean = true
+    val isNew: Boolean = true,
+    val refreshDeviceId: Boolean = false
 )
 
 /** A quick preset: [draft] opens the server dialog; null opens the plugin picker, or REA's own dialog when [rea]. */
@@ -196,7 +199,6 @@ private fun validateDshMcp(list: List<DshMcpServer>): String? {
 fun DshMcpPage(backend: ai.antigem.data.agent.dsh.DshChatBackend, onOpenRea: () -> Unit = {}, onOpenReaGroups: () -> Unit = {}) {
     val settings = backend.settings
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
     val config by settings.config.collectAsState()
     val loadError by settings.error.collectAsState()
     val restartPending by settings.restartPending.collectAsState()
@@ -262,8 +264,8 @@ fun DshMcpPage(backend: ai.antigem.data.agent.dsh.DshChatBackend, onOpenRea: () 
         }
     }
 
-    val deviceId = remember(context) { ai.antigem.data.remote.LocalServerAuth.key(context) }
-    val deviceHeaders = if (deviceId.isNotBlank()) mapOf("X-Device-Id" to deviceId) else emptyMap()
+    val deviceId = currentMcpDeviceId()
+    val deviceHeaders = mapOf(McpDeviceId.HEADER to deviceId)
     val bridge = ai.antigem.data.remote.AndroidLocalBridgeServer
     fun local(name: String, path: String) = DshMcpDraft(name = name, url = "http://127.0.0.1:${bridge.DEFAULT_PORT}$path", headers = dshHeaderLines(deviceHeaders))
     // the Network Interceptor preset only while it is on (Settings → Network Interceptor)
@@ -389,6 +391,7 @@ fun DshMcpPage(backend: ai.antigem.data.agent.dsh.DshChatBackend, onOpenRea: () 
                 if (i > 0) HorizontalDivider(Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                 val isLocal = srv.transport == DSH_MCP_STDIO
                 val where = if (isLocal) (listOf(srv.command) + srv.args).joinToString(" ") else srv.url
+                val deviceIdOutdated = !isLocal && McpDeviceId.needsUpdate(srv.url, srv.headers, deviceId)
                 val offColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
                 Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Outlined.Hub, null, tint = if (srv.disabled) offColor else DshAccent, modifier = Modifier.size(18.dp))
@@ -414,11 +417,18 @@ fun DshMcpPage(backend: ai.antigem.data.agent.dsh.DshChatBackend, onOpenRea: () 
                         // TalkBack: which one this turns on or off
                         modifier = Modifier.semantics { contentDescription = srv.name }
                     )
-                    TextButton(onClick = { draft = srv.toDraft() }, enabled = busy == null) { Text(L.common.edit) }
+                    TextButton(onClick = {
+                        val existing = srv.toDraft()
+                        draft = if (deviceIdOutdated) existing.copy(
+                            headers = dshHeaderLines(McpDeviceId.withCurrentHeader(srv.headers, deviceId)),
+                            refreshDeviceId = true
+                        ) else existing
+                    }, enabled = busy == null) { Text(L.common.edit) }
                     IconButton(onClick = { toRemove = srv }, enabled = busy == null) {
                         Icon(Icons.Outlined.Delete, L.common.remove, tint = MaterialTheme.colorScheme.error)
                     }
                 }
+                if (deviceIdOutdated) McpDeviceIdWarning(Modifier.padding(top = 4.dp))
             }
         }
     }
@@ -437,7 +447,20 @@ fun DshMcpPage(backend: ai.antigem.data.agent.dsh.DshChatBackend, onOpenRea: () 
 
     draft?.let { d ->
         DshMcpServerDialog(d, takenNames = servers.map { it.name }.toSet(), onDismiss = { draft = null }) { saved, done ->
-            val server = saved.toServer()
+            var server = saved.toServer()
+            if (d.refreshDeviceId && saved.remote) {
+                val headers = McpDeviceId.editedHeaders(server.url, server.headers, deviceId)
+                if (server.url == d.url.trim()) {
+                    val existing = settings.config.value?.mcp?.firstOrNull { it.name == d.name && it.url == d.url && it.transport == DSH_MCP_HTTP }
+                    if (existing == null) {
+                        done(L.settings.mcpDeviceId.serverChanged)
+                        return@DshMcpServerDialog
+                    }
+                    server = existing.copy(headers = headers)
+                } else {
+                    server = server.copy(headers = headers)
+                }
+            }
             putServer(server, if (saved.isNew) null else d.name) { err ->
                 if (err == null) {
                     draft = null
@@ -470,6 +493,9 @@ private fun DshMcpServerDialog(
         title = { Text(if (initial.isNew) L.codex.mcp.addAnMcpServer else L.codex.mcp.editName(initial.name), fontWeight = FontWeight.Bold) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (initial.refreshDeviceId && d.remote && McpDeviceId.isAppEndpoint(d.url)) {
+                    Text(L.settings.mcpDeviceId.saveHint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))
+                }
                 OutlinedTextField(
                     d.name, { d = d.copy(name = it) }, label = { Text(L.common.name) }, singleLine = true, enabled = initial.isNew,
                     isError = nameTaken || nameBad, modifier = Modifier.fillMaxWidth(),

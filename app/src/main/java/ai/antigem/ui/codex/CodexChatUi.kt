@@ -375,9 +375,14 @@ fun codexQuotaWindows(limits: ai.antigem.data.agent.codex.CodexRateLimits?): Lis
 /** Codex's model picker: the models the signed-in account can use, under the plan's usage limits. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CodexModelSheet(backend: CodexChatBackend, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
-    val models by backend.availableModels.collectAsState()
+fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
+    val availableModels by backend.availableModels.collectAsState()
+    val models = remember(availableModels, apiModelsOnly) {
+        if (apiModelsOnly) availableModels.filter { ai.antigem.data.agent.codex.codexProviderOf(it.id).isNotEmpty() } else availableModels
+    }
     val selected by backend.selectedModelId.collectAsState()
+    val isRunning by backend.isCurrentChatActivelyRunning.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val refreshing by backend.isRefreshingModels.collectAsState()
     val error by backend.modelsError.collectAsState()
     val limits by backend.rateLimits.collectAsState()
@@ -445,8 +450,20 @@ fun CodexModelSheet(backend: CodexChatBackend, onOpenSettings: () -> Unit, onDis
                 Spacer(Modifier.height(8.dp))
             }
             error?.let { Text(it, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp)) }
+            val onPickModel: (String) -> Unit = { id ->
+                if (isRunning) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "Wait for the reply to finish or stop it to switch models",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    backend.selectModel(id)
+                    onDismiss()
+                }
+            }
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
-                items(ownShown, key = { it.id }) { m -> CodexModelRow(m, m.id == selected) { backend.selectModel(m.id); onDismiss() } }
+                items(ownShown, key = { it.id }) { m -> CodexModelRow(m, m.id == selected) { onPickModel(m.id) } }
                 custom.forEach { (_, list) ->
                     val providerName = list.first().baseName
                     item(key = "provider:" + ai.antigem.data.agent.codex.codexProviderOf(list.first().id)) {
@@ -456,7 +473,7 @@ fun CodexModelSheet(backend: CodexChatBackend, onOpenSettings: () -> Unit, onDis
                             modifier = Modifier.padding(top = 12.dp, bottom = 4.dp, start = 4.dp)
                         )
                     }
-                    items(list, key = { it.id }) { m -> CodexModelRow(m, m.id == selected) { backend.selectModel(m.id); onDismiss() } }
+                    items(list, key = { it.id }) { m -> CodexModelRow(m, m.id == selected) { onPickModel(m.id) } }
                 }
             }
             Spacer(Modifier.height(6.dp))

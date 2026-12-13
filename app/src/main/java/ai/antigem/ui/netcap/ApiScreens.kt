@@ -1,6 +1,6 @@
 package ai.antigem.ui.netcap
 
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -212,8 +212,8 @@ internal fun ApiRunnerScreen(startId: String?) {
             delay(400)
         }
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         scope.launch {
             dataFile = withContext(Dispatchers.IO) {
                 runCatching {
@@ -342,8 +342,8 @@ internal fun ApiImportScreen(into: String?) {
     var format by remember { mutableStateOf("auto") }
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<Pair<List<String>, List<String>>?>(null) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         scope.launch {
             file = withContext(Dispatchers.IO) {
                 runCatching {

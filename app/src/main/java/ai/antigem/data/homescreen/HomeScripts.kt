@@ -593,10 +593,9 @@ case "${'$'}l" in "${'$'}HOME"/.shortcuts/*) ;; *) exit 2;; esac
                 folder = LocalEnvironmentManager.getHomeDir(app).absolutePath
                 command = command(real)
             }
-            // the app's service keeps the process (and the script) alive in the background
-            runCatching { ai.antigem.data.service.AntiGemService.start(app) }
             val run = runCatching {
-                RunManager.start(app, name = name, command = command, folder = folder, origin = "home")
+                ai.antigem.data.service.AntiGemService.startForHomeScript(app)
+                RunManager.startHomeScript(app, name, command, folder)
             }.getOrElse {
                 toast(app, L.homescreen.homeScripts.couldNotStartNameMessage(name, it.message))
                 refused()

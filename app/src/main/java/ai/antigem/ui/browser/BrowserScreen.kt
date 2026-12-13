@@ -1,5 +1,7 @@
 package ai.antigem.ui.browser
 
+import ai.antigem.ui.components.showFilePickerUnavailable
+import ai.antigem.ui.components.tryLaunchFilePicker
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -215,19 +217,20 @@ fun BrowserScreen(
         fallbackIntent: Intent?
     ): Boolean {
         chooserState.activeRequest = request
-        val launchedPrimary = runCatching { filePickerLauncher.launch(primaryIntent) }.isSuccess
+        val launchedPrimary = runCatching { filePickerLauncher.tryLaunchFilePicker(primaryIntent) }.getOrDefault(false)
         if (launchedPrimary) return true
         chooserState.clearTempCameraFile(deleteFile = true)
         if (fallbackIntent != null && fallbackIntent !== primaryIntent) {
-            val launchedFallback = runCatching { filePickerLauncher.launch(fallbackIntent) }.isSuccess
+            val launchedFallback = runCatching { filePickerLauncher.tryLaunchFilePicker(fallbackIntent) }.getOrDefault(false)
             if (launchedFallback) return true
         }
         val allowMultiple = request.params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
         val launchedPlain = runCatching {
-            filePickerLauncher.launch(buildFallbackPickerIntent(allowMultiple))
-        }.isSuccess
+            filePickerLauncher.tryLaunchFilePicker(buildFallbackPickerIntent(allowMultiple))
+        }.getOrDefault(false)
         if (launchedPlain) return true
         chooserState.activeRequest = null
+        showFilePickerUnavailable(context)
         return false
     }
 

@@ -8,7 +8,7 @@ import ai.antigem.theme.AppColors
 import ai.antigem.theme.ClaudeTerracotta
 import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.ui.components.toggleRowSemantics
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -79,8 +79,8 @@ internal fun ChrootFoldersEditor(user: String, binds: List<ChrootBind>, onChange
         if (readOnlyDefault != null) readOnly = readOnlyDefault
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberFilePickerLauncher
         val path = StoragePaths.treeUriToPath(uri)
         if (path != null) choose(path)
         else pickError = L.settings.chrootFoldersEditor.thatFolderIsNotOnThe

@@ -25,6 +25,7 @@ import ai.antigem.ui.chat.ChatScreen
 import ai.antigem.ui.browser.BrowserScreen
 import ai.antigem.ui.chat.ChatViewModel
 import ai.antigem.ui.chat.ChatViewModelHolder
+import ai.antigem.data.service.BackgroundRecovery
 import ai.antigem.ui.ide.IdeScreen
 import ai.antigem.ui.components.pageSnapshotSource
 import ai.antigem.ui.components.hiddenWhileOffscreen
@@ -112,6 +113,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BackgroundRecovery.onUserOpened(this)
         enableEdgeToEdge()
         instanceRef = java.lang.ref.WeakReference(this)
         ai.antigem.data.jarvis.JarvisPreferences.init(this)
@@ -132,10 +134,7 @@ class MainActivity : ComponentActivity() {
         // web data in a spare folder because an old AntiGem process is stuck closing: says so once
         ai.antigem.ui.browser.WebViewDataDir.noticeIfSpare(this)
 
-        if (ai.antigem.ui.components.PermissionUtils.hasNotificationPermission(this)) {
-            ai.antigem.data.service.AntiGemService.start(this, fromForeground = true)
-            ai.antigem.data.local.LocalServerManager.autoStartOnAppLaunch(this)
-        }
+        ai.antigem.data.service.AntiGemService.startForChatScreen(this)
         ai.antigem.data.daemon.IdeDaemonManager.init(this)
         ai.antigem.ui.browser.BrowserSessionManager.instance.init(this)
         ai.antigem.data.local.LocalTerminalBridge.instance.init(this)
@@ -938,6 +937,7 @@ class MainActivity : ComponentActivity() {
                                                     if (previousViewMode == AppViewMode.TEAMS) AppViewMode.CHAT else previousViewMode
                                             },
                                             onShowChat = {
+                                                ai.antigem.ui.teams.TeamsNav.closeMainChat()
                                                 previousViewMode = currentViewMode
                                                 currentViewMode = AppViewMode.CHAT
                                             }
@@ -1374,6 +1374,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     }
+                    ai.antigem.ui.vscreen.VScreenOverlay()
                 }
             }
             }
@@ -1402,10 +1403,7 @@ class MainActivity : ComponentActivity() {
             recreate()
             return
         }
-        if (ai.antigem.ui.components.PermissionUtils.hasNotificationPermission(this)) {
-            ai.antigem.data.service.AntiGemService.start(this, fromForeground = true)
-            ai.antigem.data.local.LocalServerManager.autoStartOnAppLaunch(this)
-        }
+        ai.antigem.data.service.AntiGemService.startForChatScreen(this)
         // the chroot's DNS: a network switch the callback missed while AntiGem was in the background (no root call when unchanged)
         val chroot = ai.antigem.data.local.chroot.ChrootManager
         if (chroot.isActiveNow()) chroot.scope.launch { chroot.refreshDns(applicationContext) }

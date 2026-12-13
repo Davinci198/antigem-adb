@@ -64,7 +64,7 @@ object JarvisLauncher {
                 delay(SERVICE_IDLE_MS)
                 if (startedService && !JarvisPreferences.handsFree.value && !JarvisController.panelOpen.value) {
                     startedService = false
-                    runCatching { JarvisService.stop(a) }
+                    JarvisService.stop()
                 }
             }
         }

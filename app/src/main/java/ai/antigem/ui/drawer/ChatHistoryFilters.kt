@@ -10,6 +10,8 @@ import ai.antigem.ui.components.accent
 import ai.antigem.ui.components.label
 import ai.antigem.ui.jarvis.Cyan
 import ai.antigem.ui.jarvis.JarvisBotIcon
+import ai.antigem.ui.teams.TeamsAccent
+import ai.antigem.ui.teams.TeamsEmblemIcon
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -17,10 +19,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Forum
@@ -45,7 +49,11 @@ internal fun ChatHistoryFilters(
     jarvisEnabled: Boolean,
     jarvisSelected: Boolean,
     onSelectAgent: (AgentKind?) -> Unit,
-    onSelectJarvis: () -> Unit
+    onSelectJarvis: () -> Unit,
+    teamsEnabled: Boolean = false,
+    teamsSelected: Boolean = false,
+    teamsHasUnread: Boolean = false,
+    onSelectTeams: () -> Unit = {}
 ) {
     FlowRow(
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp).selectableGroup(),
@@ -54,7 +62,7 @@ internal fun ChatHistoryFilters(
     ) {
         ChatFilterIcon(
             label = L.drawer.chatHistoryDrawer.allChats,
-            selected = !jarvisSelected && selectedAgent == null,
+            selected = !jarvisSelected && !teamsSelected && selectedAgent == null,
             accent = ClaudeTerracotta,
             onClick = { onSelectAgent(null) }
         ) {
@@ -63,7 +71,7 @@ internal fun ChatHistoryFilters(
         agents.forEach { agent ->
             ChatFilterIcon(
                 label = agent.label(),
-                selected = !jarvisSelected && selectedAgent == agent,
+                selected = !jarvisSelected && !teamsSelected && selectedAgent == agent,
                 accent = agent.accent(),
                 onClick = { onSelectAgent(agent) }
             ) { background ->
@@ -80,6 +88,17 @@ internal fun ChatHistoryFilters(
                 JarvisBotIcon(19.dp)
             }
         }
+        if (teamsEnabled) {
+            ChatFilterIcon(
+                label = L.common.teams,
+                selected = teamsSelected,
+                accent = TeamsAccent,
+                badgeDot = teamsHasUnread && !teamsSelected,
+                onClick = onSelectTeams
+            ) {
+                TeamsEmblemIcon(19.dp, TeamsAccent)
+            }
+        }
     }
 }
 
@@ -88,6 +107,7 @@ private fun ChatFilterIcon(
     label: String,
     selected: Boolean,
     accent: Color,
+    badgeDot: Boolean = false,
     onClick: () -> Unit,
     icon: @Composable (background: Color) -> Unit
 ) {
@@ -105,5 +125,15 @@ private fun ChatFilterIcon(
         contentAlignment = Alignment.Center
     ) {
         icon(fill.compositeOver(MaterialTheme.colorScheme.surface))
+        if (badgeDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = (-4).dp, y = 4.dp)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(accent)
+            )
+        }
     }
 }

@@ -242,7 +242,7 @@ object NetcapManager {
         control = null
         _state.update { it.copy(engine = if (code == 0) Engine.STOPPED else Engine.ERROR,
             error = if (code == 0) null else "exit code $code" + lastLogLines(), capturing = false) }
-        NetcapVpnService.stop(appContext)
+        NetcapVpnService.stop()
     }
 
     private fun stopProcess() {
@@ -451,14 +451,13 @@ object NetcapManager {
                 if (err != null) reply(id) { put("error", err) } else reply(id)
             }
             "stop_capture" -> {
-                NetcapVpnService.stop(appContext)
-                _state.update { it.copy(capturing = false) }
+                NetcapVpnService.stop()
                 reply(id)
             }
             // root capture: a listener stopped by itself, so the apps it served would have no network
             "transparent_failed" -> {
                 Log.w(TAG, "root capture failed in the engine: ${m.optString("error")}")
-                NetcapVpnService.stop(appContext)
+                NetcapVpnService.stop()
             }
             "owner" -> {
                 val (uid, app) = owner(m.optString("proto"), m.optString("src"), m.optString("dst"))

@@ -725,6 +725,13 @@
         <receiver
             android:name="ai.antigem.data.miniapps.MiniAppAlarmReceiver"
             android:exported="false" />
+        <receiver
+            android:name="ai.antigem.data.service.BackgroundRecoveryReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <!-- Android drops alarms on reboot (and shifts them on clock / time-zone changes): set them again -->
         <receiver
             android:name="ai.antigem.data.miniapps.MiniAppBootReceiver"

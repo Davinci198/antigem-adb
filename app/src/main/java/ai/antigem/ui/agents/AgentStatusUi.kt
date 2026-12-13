@@ -151,6 +151,7 @@ fun agyNotInstalled(state: SystemConnectionState, cli: ai.antigem.data.remote.Br
 fun claudeStatusEntry(
     state: ClaudeStatus,
     status: ClaudeCliStatus?,
+    hasCustomModels: Boolean,
     error: String?,
     serverRestarting: Boolean,
     onSignIn: () -> Unit,
@@ -161,14 +162,16 @@ fun claudeStatusEntry(
     if (serverRestarting) {
         return AgentStatusEntry(AgentKind.CLAUDE, L.common.restarting, ClaudeStatus.CHECKING.dotColor, L.agents.agentStatusUi.theLocalServerIsRestarting, pending = true)
     }
-    val auth = status?.auth
+    val availability = state.withCustomModels(hasCustomModels)
+    val apiReady = availability != state
+    val auth = status?.auth?.takeUnless { apiReady }
     fun entry(detail: String? = null, action: AgentStatusAction? = null) = AgentStatusEntry(
-        AgentKind.CLAUDE, state.label, state.dotColor, detail, action,
-        pending = state == ClaudeStatus.CHECKING || state == ClaudeStatus.SIGNING_IN,
-        isReady = state == ClaudeStatus.READY,
-        isSignedOut = state == ClaudeStatus.SIGNED_OUT
+        AgentKind.CLAUDE, availability.label, availability.dotColor, detail, action,
+        pending = availability == ClaudeStatus.CHECKING || availability == ClaudeStatus.SIGNING_IN,
+        isReady = availability == ClaudeStatus.READY,
+        isSignedOut = availability == ClaudeStatus.SIGNED_OUT
     )
-    return when (state) {
+    return when (availability) {
         ClaudeStatus.CHECKING -> entry(L.agents.agentStatusUi.lookingForTheClaudeCodeCli)
         ClaudeStatus.BRIDGE_OFFLINE -> entry(error ?: L.agents.agentStatusUi.theLocalServerIsNotRunning, AgentStatusAction(L.common.start, onRestartServer))
         ClaudeStatus.BRIDGE_OUTDATED -> entry(error, AgentStatusAction(L.common.restart, onRestartServer))
@@ -176,8 +179,12 @@ fun claudeStatusEntry(
         ClaudeStatus.SIGNED_OUT -> entry(L.agents.agentStatusUi.signInWithYourClaudeSubscription, AgentStatusAction(L.common.signIn, onSignIn))
         ClaudeStatus.SIGNING_IN -> entry(L.agents.agentStatusUi.finishSigningInInYourBrowser, AgentStatusAction(L.common.open, onSignIn))
         ClaudeStatus.READY -> entry(
-            listOfNotNull(auth?.email, auth?.subscriptionType?.let { claudePlanLabel(it) }, status?.version?.substringBefore(" "))
-                .joinToString(" · ").ifBlank { null }
+            listOfNotNull(
+                if (apiReady) L.common.apiConfigured else null,
+                auth?.email,
+                auth?.subscriptionType?.let { claudePlanLabel(it) },
+                status?.version?.substringBefore(" ")
+            ).joinToString(" · ").ifBlank { null }
         )
         ClaudeStatus.ERROR -> entry(error, AgentStatusAction(L.common.retry, onRetry))
     }
@@ -220,6 +227,7 @@ fun codexStatusEntry(
     state: ai.antigem.data.agent.codex.CodexState,
     status: ai.antigem.data.agent.codex.CodexStatus?,
     account: ai.antigem.data.agent.codex.CodexAccount?,
+    hasCustomModels: Boolean,
     serverRestarting: Boolean,
     onSetup: () -> Unit,
     onSignIn: () -> Unit,
@@ -245,8 +253,12 @@ fun codexStatusEntry(
     return when (state) {
         CodexState.CHECKING -> entry(L.agents.agentStatusUi.startingWaitingForTheServer)
         CodexState.READY -> entry(
-            listOfNotNull(account?.email, account?.plan?.replaceFirstChar { it.uppercase() }, status?.version?.let { L.agents.agentStatusUi.codexValue(it) })
-                .joinToString(" · ").ifBlank { null }
+            listOfNotNull(
+                if (state.isReadyViaApi(account, hasCustomModels)) L.common.apiConfigured else null,
+                account?.email,
+                account?.plan?.replaceFirstChar { it.uppercase() },
+                status?.version?.let { L.agents.agentStatusUi.codexValue(it) }
+            ).joinToString(" · ").ifBlank { null }
         )
         CodexState.SIGNED_OUT -> entry(L.agents.agentStatusUi.signInWithYourChatgptAccount, AgentStatusAction(L.common.signIn, onSignIn))
         CodexState.NOT_INSTALLED -> entry(

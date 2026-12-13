@@ -134,7 +134,7 @@ class BrowserExtensionManager private constructor() {
     private val http = OkHttpClient.Builder().proxySelector(ai.antigem.data.remote.core.LocalDirectProxySelector).readTimeout(210, TimeUnit.SECONDS).connectTimeout(3, TimeUnit.SECONDS).build()
 
     fun runtimeFile(context: Context) = File(context.filesDir, "browser-runtime/extension-host.mjs")
-    fun hostPort() = ai.antigem.data.remote.AndroidLocalBridgeServer.DEFAULT_PORT + 100
+    fun hostPort() = ai.antigem.data.remote.AndroidLocalBridgeServer.EXTENSION_HOST_PORT
 
     private fun deviceId() = appContext?.let { ai.antigem.data.remote.LocalServerAuth.key(it) }.orEmpty()
 

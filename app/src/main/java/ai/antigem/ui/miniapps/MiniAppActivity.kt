@@ -16,6 +16,7 @@ import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import android.widget.Toast
 import ai.antigem.SafeComponentActivity
+import ai.antigem.ui.components.registerFilePickerLauncher
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -156,8 +157,8 @@ open class MiniAppActivity : SafeComponentActivity(), MiniAppHost {
 
     // ---- activity results as suspend functions
     private var pickCont: CancellableContinuation<List<Uri>>? = null
-    private val pickOne = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> pickCont?.resume(listOfNotNull(uri)); pickCont = null }
-    private val pickMany = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris -> pickCont?.resume(uris); pickCont = null }
+    private val pickOne = registerFilePickerLauncher(ActivityResultContracts.GetContent()) { uri -> finishFilePick(listOfNotNull(uri)) }
+    private val pickMany = registerFilePickerLauncher(ActivityResultContracts.GetMultipleContents(), ::finishFilePick)
     private var permCont: CancellableContinuation<Boolean>? = null
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r -> permCont?.resume(r.values.all { it }); permCont = null }
 
@@ -341,8 +342,14 @@ open class MiniAppActivity : SafeComponentActivity(), MiniAppHost {
         runCatching { if (video) takeVideo.launch(uri) else takePicture.launch(uri) }.onFailure { captureCont = null; if (c.isActive) c.resume(null) }
     }
 
+    private fun finishFilePick(uris: List<Uri>) {
+        val continuation = pickCont
+        pickCont = null
+        continuation?.resume(uris)
+    }
+
     override suspend fun pickFiles(accept: String, multiple: Boolean): List<Uri> = suspendCancellableCoroutine { c ->
-        pickCont?.resume(emptyList())
+        finishFilePick(emptyList())
         pickCont = c
         if (multiple) pickMany.launch(accept) else pickOne.launch(accept)
     }

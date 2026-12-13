@@ -2,6 +2,7 @@ package ai.antigem.ui.teams
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -89,13 +90,15 @@ fun TeamPage(vm: ChatViewModel, teamId: String, isVisible: Boolean, onBack: () -
     var confirmDelete by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
         TeamsTopBar(title = team.name, onBack = onBack) {
-            IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = L.teams.team.more) }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text(L.teams.team.editTeam) }, onClick = { menu = false; edit = true })
-                DropdownMenuItem(text = { Text(if (team.paused) L.teams.team.resumeTeam else L.teams.team.pauseTeam) },
-                    onClick = { menu = false; TeamCore.setTeamPaused(team.id, !team.paused) })
-                DropdownMenuItem(text = { Text(L.teams.team.exportTeam) }, onClick = { menu = false; exporting = true })
-                DropdownMenuItem(text = { Text(L.teams.team.deleteTeam) }, onClick = { menu = false; confirmDelete = true })
+            Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = L.teams.team.more) }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text(L.teams.team.editTeam) }, onClick = { menu = false; edit = true })
+                    DropdownMenuItem(text = { Text(if (team.paused) L.teams.team.resumeTeam else L.teams.team.pauseTeam) },
+                        onClick = { menu = false; TeamCore.setTeamPaused(team.id, !team.paused) })
+                    DropdownMenuItem(text = { Text(L.teams.team.exportTeam) }, onClick = { menu = false; exporting = true })
+                    DropdownMenuItem(text = { Text(L.teams.team.deleteTeam) }, onClick = { menu = false; confirmDelete = true })
+                }
             }
         }
         OfficeStrip(vm, members, team.lead, chatId, isVisible, onMember)

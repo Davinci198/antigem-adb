@@ -18,9 +18,11 @@ object CrashReportScrubber {
     private val longSecret = Regex("""\b[A-Za-z0-9_\-+/=]{32,}\b""")
     private val secretHeader = Regex("""x-ag[a-z0-9 ]{12}_9qx""", RegexOption.IGNORE_CASE)
 
-    fun scrub(context: Context, report: String): String {
+    fun scrub(context: Context, report: String): String = scrub(context.packageName, report)
+
+    internal fun scrub(packageName: String, report: String): String {
         var s = report
-        val pkg = Regex.escape(context.packageName)
+        val pkg = Regex.escape(packageName)
         // the app's home first (the common case), then the rest of its data folder
         s = s.replace(Regex("""/data/(?:data|user/\d+)/$pkg/files/home"""), "~")
         s = s.replace(Regex("""/data/(?:data|user/\d+|user_de/\d+)/$pkg"""), "<app>")
@@ -33,7 +35,9 @@ object CrashReportScrubber {
         s = s.replace(quotedHost) { "${it.groupValues[1]}<host>${it.groupValues[3]}" }
         s = s.replace(ipv4, "<ip>")
         s = s.replace(ipv6, "<ip>")
-        s = s.replace(longSecret, "<hidden>")
+        s = s.replace(longSecret) { match ->
+            if (match.value == ForegroundServiceCrash.EXCEPTION) match.value else "<hidden>"
+        }
         return s
     }
 }

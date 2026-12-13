@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -19,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import androidx.annotation.MainThread
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
@@ -31,6 +33,7 @@ import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.data.remote.AdbTunnel
 import ai.antigem.data.remote.RemoteServerManager
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +54,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.UUID
 import kotlin.coroutines.resume
 import ai.antigem.i18n.L
 
@@ -116,10 +120,16 @@ object AdbConnectManager {
     val state: StateFlow<State> = _state.asStateFlow()
 
     private lateinit var appContext: Context
-    private var pairingJob: Job? = null
+    @Volatile private var pairingJob: Job? = null
     private var autoConnectJob: Job? = null
     private var installJob: Job? = null
-    @Volatile private var pairingServiceRunning = false
+    // Pairing requests and notification actions are owned by the main thread. Discovery and adb run on IO.
+    private class PairingAttempt(val foreground: Boolean) {
+        val id: String = UUID.randomUUID().toString()
+        var codeJob: Job? = null
+        var stopService: (() -> Unit)? = null
+    }
+    private var activePairing: PairingAttempt? = null
 
     private val prefs get() = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -592,35 +602,91 @@ object AdbConnectManager {
 
     // ---------------- pairing ----------------
 
-    fun startPairing(context: Context) {
-        if (pairingJob?.isActive == true) return
+    @MainThread fun startPairing(context: Context): Boolean {
+        if (pairingJob?.isActive == true) return true
+        stopPairing()
+        val attempt = PairingAttempt(foreground = true)
+        activePairing = attempt
         _state.update { it.copy(pairing = Pairing.Searching, message = null) }
-        pairingServiceRunning = true
-        ContextCompat.startForegroundService(context, Intent(context, AdbPairingService::class.java))
+        try {
+            val intent = Intent(context, AdbPairingService::class.java)
+                .setAction(AdbPairingService.ACTION_START)
+                .putExtra(AdbPairingService.EXTRA_ATTEMPT, attempt.id)
+                .putExtra(AdbPairingService.EXTRA_NOTIFICATION, pairingNotification(context, attempt.id))
+            ContextCompat.startForegroundService(context, intent)
+        } catch (e: RuntimeException) {
+            pairingServiceStartFailed(attempt.id, e)
+            return false
+        }
         pairingJob = scope.launch {
             launch {
                 delay(10 * 60_000L)
-                if (_state.value.pairing !is Pairing.InProgress) stopPairing(context)
+                withContext(Dispatchers.Main.immediate) {
+                    if (activePairing === attempt && _state.value.pairing !is Pairing.InProgress) stopPairing()
+                }
             }
             // The pairing dialog advertises a fresh port each time it opens; always use the newest
-            runCatching {
+            try {
                 localServicePorts(PAIRING_SERVICE).collect { port ->
-                    if (_state.value.pairing !is Pairing.InProgress) setPairing(Pairing.Ready(port))
+                    withContext(Dispatchers.Main.immediate) {
+                        if (activePairing === attempt && _state.value.pairing !is Pairing.InProgress) {
+                            setPairing(Pairing.Ready(port))
+                        }
+                    }
                 }
-            }.onFailure { if (it !is kotlinx.coroutines.CancellationException) setPairing(Pairing.Failed(it.message ?: L.adb.connectManager.mdnsDiscoveryFailed, null)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (activePairing === attempt && _state.value.pairing !is Pairing.InProgress) {
+                        setPairing(Pairing.Failed(e.message ?: L.adb.connectManager.mdnsDiscoveryFailed, null))
+                    }
+                }
+            }
         }
+        return true
     }
 
-    fun stopPairing(context: Context) {
-        pairingServiceRunning = false
+    @MainThread fun stopPairing() {
+        val attempt = activePairing
+        activePairing = null
+        attempt?.codeJob?.cancel()
         pairingJob?.cancel()
         pairingJob = null
         _state.update { if (it.pairing is Pairing.Paired) it else it.copy(pairing = Pairing.Idle) }
-        context.stopService(Intent(context, AdbPairingService::class.java))
+        attempt?.stopService?.invoke()
+    }
+
+    @MainThread internal fun attachPairingService(id: String, stop: () -> Unit): Boolean {
+        val attempt = activePairing ?: return false
+        if (attempt.id != id || !attempt.foreground) return false
+        attempt.stopService = stop
+        // Discovery may have found the port before the service could post its initial notification.
+        setPairing(_state.value.pairing)
+        return true
+    }
+
+    @MainThread internal fun isPairingAttempt(id: String?) = id != null && activePairing?.id == id
+
+    @MainThread internal fun pairingServiceStartFailed(id: String, error: RuntimeException) {
+        Log.w(TAG, "Pairing service could not go foreground", error)
+        if (isPairingAttempt(id)) {
+            stopPairing()
+            setPairing(Pairing.Failed(error.message ?: L.adb.connectManager.pairingFailed, null))
+        }
+    }
+
+    @MainThread internal fun pairingServiceDestroyed(id: String) {
+        if (isPairingAttempt(id)) {
+            activePairing?.stopService = null
+            stopPairing()
+        }
     }
 
     /** Takes what was typed in the notification: the 6-digit code, or "port code" when no port was found. */
-    fun submitPairingCode(context: Context, input: String) {
+    @MainThread internal fun submitPairingCode(input: String) {
+        val attempt = activePairing ?: return
+        if (attempt.codeJob?.isActive == true) return
         val numbers = Regex("\\d+").findAll(input).map { it.value }.toList()
         val current = _state.value.pairing
         val knownPort = (current as? Pairing.Ready)?.port ?: (current as? Pairing.Failed)?.port
@@ -637,50 +703,80 @@ object AdbConnectManager {
             setPairing(Pairing.Failed(L.adb.connectManager.pairingPortNotFoundYetTap, null))
             return
         }
-        pair(context, port, code)
+        pair(attempt, port, code)
     }
 
     /** Pairs with a port and code typed in the app (the manual fallback). */
-    fun pairManually(context: Context, port: Int, code: String) {
-        if (_state.value.pairing is Pairing.InProgress) return
-        pair(context, port, code.trim())
+    @MainThread fun pairManually(port: Int, code: String) {
+        val attempt = activePairing ?: PairingAttempt(foreground = false).also { activePairing = it }
+        if (attempt.codeJob?.isActive == true) return
+        pair(attempt, port, code.trim())
     }
 
-    private fun pair(context: Context, port: Int, code: String) = scope.launch {
+    private fun pair(attempt: PairingAttempt, port: Int, code: String) {
         setPairing(Pairing.InProgress(port))
+        attempt.codeJob = scope.launch { completePairing(attempt, port, code) }
+    }
+
+    private suspend fun completePairing(attempt: PairingAttempt, port: Int, code: String) {
         val host = _state.value.host
-        val out = if (remote) AdbTunnel.pairServer(appContext, code, port).fold({ "Successfully paired" }, { it.message ?: L.adb.connectManager.pairingFailed })
-        else adb("pair $host:$port $code", 25).output.trim()
+        val out = try {
+            if (remote) AdbTunnel.pairServer(appContext, code, port).fold({ "Successfully paired" }, { it.message ?: L.adb.connectManager.pairingFailed })
+            else adb("pair $host:$port $code", 25).output.trim()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e.message ?: L.adb.connectManager.pairingFailed
+        }
         if (!out.contains("Successfully paired")) {
             // Ubuntu 22.04's adb (29) has no `adb pair`: Wi-Fi pairing needs adb 30 or newer
-            if (out.contains("unknown command", ignoreCase = true)) {
-                setPairing(Pairing.Failed(L.adb.connectManager.thisAdbIsTooOldTo, port))
-                return@launch
+            val failure = if (out.contains("unknown command", ignoreCase = true)) {
+                L.adb.connectManager.thisAdbIsTooOldTo
+            } else {
+                val reason = out.lineSequence().lastOrNull { it.isNotBlank() }?.removePrefix("error: ") ?: L.adb.connectManager.noResponseFromAdb
+                L.adb.connectManager.reasonCheckTheCodeAndTry(reason)
             }
-            val reason = out.lineSequence().lastOrNull { it.isNotBlank() }?.removePrefix("error: ") ?: L.adb.connectManager.noResponseFromAdb
-            setPairing(Pairing.Failed(L.adb.connectManager.reasonCheckTheCodeAndTry(reason), port))
-            return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (activePairing === attempt) setPairing(Pairing.Failed(failure, port))
+            }
+            return
         }
-        prefs.edit().putBoolean("paired_once", true).apply()
-        _state.update { it.copy(pairedOnce = true) }
-        setPairing(Pairing.Paired)
-        pairingJob?.cancel()
-        pairingJob = null
-        val connected = connectNow(null, quiet = true)
-        val device = _state.value.connectedDevice?.serial
-        postResult(
-            if (connected) L.adb.connectManager.adbConnected else L.adb.connectManager.adbPaired,
-            if (connected) L.adb.connectManager.connectedToDeviceUseAdbIn(device) else L.adb.connectManager.pairedOpenAntigemSettingsAdbConnect
-        )
-        if (!connected) report(L.adb.connectManager.pairedButCouldntFindTheWireless, true)
-        if (pairingServiceRunning) stopPairing(context)
+        val paired = withContext(Dispatchers.Main.immediate) {
+            if (activePairing !== attempt) return@withContext false
+            prefs.edit().putBoolean("paired_once", true).apply()
+            _state.update { it.copy(pairedOnce = true) }
+            setPairing(Pairing.Paired)
+            pairingJob?.cancel()
+            pairingJob = null
+            true
+        }
+        if (!paired) return
+        val connected = try {
+            connectNow(null, quiet = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not connect after pairing", e)
+            false
+        }
+        withContext(Dispatchers.Main.immediate) {
+            if (activePairing !== attempt) return@withContext
+            val device = _state.value.connectedDevice?.serial
+            postResult(
+                if (connected) L.adb.connectManager.adbConnected else L.adb.connectManager.adbPaired,
+                if (connected) L.adb.connectManager.connectedToDeviceUseAdbIn(device) else L.adb.connectManager.pairedOpenAntigemSettingsAdbConnect
+            )
+            if (!connected) report(L.adb.connectManager.pairedButCouldntFindTheWireless, true)
+            attempt.codeJob = null
+            stopPairing()
+        }
     }
 
     private fun setPairing(pairing: Pairing) {
         _state.update { it.copy(pairing = pairing) }
-        if (pairingServiceRunning) {
-            runCatching { notificationManager().notify(PAIRING_NOTIFICATION_ID, pairingNotification(appContext)) }
-        }
+        val attempt = activePairing ?: return
+        if (attempt.stopService == null) return
+        runCatching { notificationManager().notify(PAIRING_NOTIFICATION_ID, pairingNotification(appContext, attempt.id)) }
     }
 
     // ---------------- mDNS ----------------
@@ -738,7 +834,7 @@ object AdbConnectManager {
         )
     }
 
-    fun pairingNotification(context: Context): android.app.Notification {
+    internal fun pairingNotification(context: Context, attemptId: String): android.app.Notification {
         ensureChannel(context)
         val pairing = _state.value.pairing
         val (title, text) = when (pairing) {
@@ -760,7 +856,7 @@ object AdbConnectManager {
             .setContentIntent(PendingIntent.getActivity(context, 0,
                 Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).putExtra(":settings:fragment_args_key", "toggle_adb_wireless"),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-            .addAction(0, L.common.stop, servicePendingIntent(context, AdbPairingService.ACTION_STOP, 1, mutable = false))
+            .addAction(0, L.common.stop, servicePendingIntent(context, AdbPairingService.ACTION_STOP, attemptId, 1, mutable = false))
         if (pairing is Pairing.InProgress || pairing is Pairing.Paired) {
             builder.setProgress(0, 0, true)
         } else {
@@ -770,7 +866,7 @@ object AdbConnectManager {
                 .setLabel(if (hasPort) L.adb.connectManager.n6DigitPairingCode else L.adb.connectManager.portAndCodeEG37123)
                 .build()
             builder.addAction(
-                NotificationCompat.Action.Builder(0, label, servicePendingIntent(context, AdbPairingService.ACTION_CODE, 2, mutable = true))
+                NotificationCompat.Action.Builder(0, label, servicePendingIntent(context, AdbPairingService.ACTION_CODE, attemptId, 2, mutable = true))
                     .addRemoteInput(input)
                     .setAllowGeneratedReplies(false)
                     .build()
@@ -779,13 +875,16 @@ object AdbConnectManager {
         return builder.build()
     }
 
-    private fun servicePendingIntent(context: Context, action: String, requestCode: Int, mutable: Boolean): PendingIntent {
+    private fun servicePendingIntent(context: Context, action: String, attemptId: String, requestCode: Int, mutable: Boolean): PendingIntent {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or when {
             mutable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> PendingIntent.FLAG_MUTABLE
             mutable -> 0
             else -> PendingIntent.FLAG_IMMUTABLE
         }
-        return PendingIntent.getService(context, requestCode, Intent(context, AdbPairingService::class.java).setAction(action), flags)
+        val intent = Intent(context, AdbPairingService::class.java).setAction(action)
+            .setData(Uri.fromParts("antigem-adb-pairing", attemptId, null))
+            .putExtra(AdbPairingService.EXTRA_ATTEMPT, attemptId)
+        return PendingIntent.getService(context, requestCode, intent, flags)
     }
 
     private fun postResult(title: String, text: String) = runCatching {

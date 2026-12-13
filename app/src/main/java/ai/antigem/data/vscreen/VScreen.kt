@@ -90,7 +90,8 @@ object VScreen {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
-    /** The preview screen is on screen (no idle stop, frames drawn). */
+    /** At least one preview is on screen (pauses the idle timeout). */
+    private val visiblePreviews = mutableSetOf<Any>()
     private val _previewVisible = MutableStateFlow(false)
     val previewVisible: StateFlow<Boolean> = _previewVisible.asStateFlow()
 
@@ -181,9 +182,13 @@ object VScreen {
         return Triple(even(w * size.factor), even(h * size.factor), (metrics.densityDpi * size.factor).roundToInt().coerceAtLeast(72))
     }
 
-    fun setPreviewVisible(visible: Boolean) {
-        _previewVisible.value = visible
-        if (visible) lastUsedAt = System.currentTimeMillis()
+    @Synchronized
+    fun setPreviewVisible(owner: Any, visible: Boolean) {
+        val changed = if (visible) visiblePreviews.add(owner) else visiblePreviews.remove(owner)
+        if (changed) {
+            markUsed(ai = false)
+            _previewVisible.value = visiblePreviews.isNotEmpty()
+        }
     }
 
     /** A tool call used it ([ai] = the AI, not the user's preview). */

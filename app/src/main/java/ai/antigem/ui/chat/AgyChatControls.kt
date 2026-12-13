@@ -151,6 +151,8 @@ fun AgyControlsStrip(
     val projects by viewModel.projectsList.collectAsState()
     val models by viewModel.enabledModels.collectAsState()
     val selectedId by viewModel.selectedModelId.collectAsState()
+    val isRunning by viewModel.isCurrentChatActivelyRunning.collectAsState()
+    val androidContext = androidx.compose.ui.platform.LocalContext.current
     val context by viewModel.agyBackend.contextUsage.collectAsState()
     // the presets are the hub's settings: read here once the hub answers (the Settings page reads them again when it
     // opens). A hub that just started can miss the first read, so it is tried a few times.
@@ -261,8 +263,16 @@ fun AgyControlsStrip(
                     selected = m.id == selectedId,
                     leading = { LevelBars(index + 1, levels.size, AgyAccent) },
                     onClick = {
-                        levelSheet = false
-                        viewModel.selectModel(m.id)
+                        if (isRunning) {
+                            android.widget.Toast.makeText(
+                                androidContext,
+                                "Wait for the reply to finish or stop it to switch models",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            levelSheet = false
+                            viewModel.selectModel(m.id)
+                        }
                     }
                 )
             }

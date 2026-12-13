@@ -6,7 +6,7 @@ import android.os.Build
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -339,7 +339,7 @@ internal fun RecoveryKeyScreen(recoveryKey: String, title: String, onBack: (() -
     var fileSaved by remember { mutableStateOf(false) }
     var fileError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+    val saveFile = rememberFilePickerLauncher(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         PrivateSpace.endExternalPick()
         fileError = null
         if (uri != null && isOnThisPhone(context, uri)) {

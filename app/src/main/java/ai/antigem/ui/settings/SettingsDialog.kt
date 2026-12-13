@@ -86,6 +86,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -102,6 +103,7 @@ import org.json.JSONArray
 import ai.antigem.data.daemon.ProjectItem
 import ai.antigem.data.daemon.IdeDaemonManager
 import ai.antigem.data.daemon.IdeApiClient
+import ai.antigem.data.remote.McpDeviceId
 import ai.antigem.i18n.L
 import ai.antigem.ui.settings.search.searchTarget
 import ai.antigem.ui.settings.search.SearchableSetting
@@ -1273,6 +1275,9 @@ private fun MainSettingsMenu(
     val codexOn = ai.antigem.domain.model.AgentKind.CODEX in enabledAgents
     val localOn = ai.antigem.domain.model.AgentKind.LOCAL in enabledAgents
     val codexState = codex?.state?.collectAsState()?.value
+    val codexAccount = codex?.account?.collectAsState()?.value
+    val codexHasCustomModels = codex?.providers?.collectAsState()?.value?.any { it.models.isNotEmpty() } == true
+    val codexApiReady = codexState?.isReadyViaApi(codexAccount, codexHasCustomModels) == true
     val dshOn = ai.antigem.domain.model.AgentKind.DSH in enabledAgents
     val dshState = dsh?.state?.collectAsState()?.value
     val c = ai.antigem.theme.AppColors
@@ -1332,14 +1337,17 @@ private fun MainSettingsMenu(
     if (claude != null && claudeOn) {
         val status by claude.account.status.collectAsState()
         val state by claude.account.state.collectAsState()
+        val providers by claude.backend.providers.collectAsState()
+        val apiReady = state.needsSignIn && providers.any { it.models.isNotEmpty() }
         LaunchedEffect(Unit) { if (status == null) claude.account.refreshStatus() }
-        claudeValue = when (state) {
-            ai.antigem.data.agent.claude.ClaudeStatus.READY ->
+        claudeValue = when {
+            apiReady -> L.common.apiConfigured
+            state == ai.antigem.data.agent.claude.ClaudeStatus.READY ->
                 status?.auth?.subscriptionType?.let { ai.antigem.ui.agents.claudePlanLabel(it) } ?: L.common.signedIn
-            ai.antigem.data.agent.claude.ClaudeStatus.SIGNED_OUT -> L.settings.dialog.signedOut
+            state == ai.antigem.data.agent.claude.ClaudeStatus.SIGNED_OUT -> L.settings.dialog.signedOut
             else -> state.label
         }
-        claudeColor = state.dotColor
+        claudeColor = if (apiReady) QuotaGreen else state.dotColor
     }
 
     // Pets row: the chosen pet's name, or Off
@@ -1398,8 +1406,9 @@ private fun MainSettingsMenu(
                 if (claude != null && claudeOn) agentRow(SettingsSection.CLAUDE, AgentKind.CLAUDE, claudeValue, claudeColor) else null,
                 if (openCode != null && openCodeOn) agentRow(SettingsSection.OPENCODE, AgentKind.OPENCODE, openCodeState?.label,
                     if (openCodeState == ai.antigem.data.agent.opencode.OpenCodeState.READY) QuotaGreen else c.warning) else null,
-                if (codex != null && codexOn) agentRow(SettingsSection.CODEX, AgentKind.CODEX, codexState?.label,
-                    if (codexState == ai.antigem.data.agent.codex.CodexState.READY) QuotaGreen else c.warning) else null,
+                if (codex != null && codexOn) agentRow(SettingsSection.CODEX, AgentKind.CODEX,
+                    if (codexApiReady) L.common.apiConfigured else codexState?.label,
+                    if (codexApiReady || codexState == ai.antigem.data.agent.codex.CodexState.READY) QuotaGreen else c.warning) else null,
                 if (dsh != null && dshOn) agentRow(SettingsSection.DSH, AgentKind.DSH, dshState?.label,
                     if (dshState == ai.antigem.data.agent.dsh.DshState.READY) QuotaGreen else c.warning) else null,
                 if (localOn) row(SettingsSection.LOCAL, Icons.Outlined.Memory, ai.antigem.ui.components.LocalAccent) else null,
@@ -1975,6 +1984,7 @@ private fun ThemesSubScreen(
 // ==========================================
 // SUB-SCREEN 1: APPEARANCE
 // ==========================================
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppearanceSubScreen(
     chatFontScale: Float,
@@ -2272,7 +2282,7 @@ private fun AppearanceSubScreen(
                         )
                     )
                 }
-                // Fold after: how many steps in a row fold into a pill (1+ = every run, even a single step)
+                // Both 0+ and 1+ fold single-step runs.
                 if (groupAgentSteps) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
@@ -2281,14 +2291,15 @@ private fun AppearanceSubScreen(
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Row(
+                    FlowRow(
                         modifier = Modifier.searchableSetting(
                             SettingsSection.APPEARANCE, L.settings.dialog.foldAfterStepsInARow,
                             keywords = "group agent minimum pill", jarvis = "group_steps_min"
                         ).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        (1..6).forEach { n ->
+                        (0..6).forEach { n ->
                             val isSelected = groupStepsMin == n
                             Surface(
                                 modifier = Modifier
@@ -3922,6 +3933,7 @@ private fun McpSubScreen(
     var serverToDelete by remember { mutableStateOf<String?>(null) }
     var expandedTools by remember { mutableStateOf(setOf<String>()) }
     var expandedErrors by remember { mutableStateOf(setOf<String>()) }
+    val deviceId = currentMcpDeviceId()
 
     // Auto-dismiss status toast after 3.5 seconds
     LaunchedEffect(statusMessage) {
@@ -4133,21 +4145,19 @@ private fun McpSubScreen(
         )
 
         run {
-            val context = LocalContext.current
-            val deviceId = remember(context) { ai.antigem.data.remote.LocalServerAuth.key(context) }
+            val deviceHeaders = mapOf(McpDeviceId.HEADER to deviceId)
             val extensionManager = remember { ai.antigem.ui.browser.BrowserExtensionManager.instance }
             if (chooseWebViewExtension) WebViewExtensionMcpPicker(onDismiss = { chooseWebViewExtension = false }) { extension ->
                 serverToEdit = ai.antigem.domain.model.McpServerSpec(
                     serverName = extensionManager.mcpServerName(extension.id),
                     serverUrl = extensionManager.mcpUrl(extension.id),
-                    headers = if (deviceId.isNotBlank()) mapOf("X-Device-Id" to deviceId) else emptyMap()
+                    headers = deviceHeaders
                 )
                 chooseWebViewExtension = false
                 showDialog = true
             }
             val bridge = ai.antigem.data.remote.AndroidLocalBridgeServer
             val local = "http://127.0.0.1:${bridge.DEFAULT_PORT}"
-            val deviceHeaders = if (deviceId.isNotBlank()) mapOf("X-Device-Id" to deviceId) else emptyMap()
             fun localSpec(name: String, path: String) =
                 ai.antigem.domain.model.McpServerSpec(serverName = name, serverUrl = "$local$path", headers = deviceHeaders)
             // Already added (the plugin developer also under its old name): edit that one instead of adding a duplicate
@@ -4354,9 +4364,11 @@ private fun McpSubScreen(
             val isExpanded = expandedTools.contains(server.name)
             val isErrorExpanded = expandedErrors.contains(server.name)
             val isSse = server.spec?.serverUrl?.isNotBlank() == true
+            val deviceIdOutdated = McpDeviceId.needsUpdate(server.spec?.serverUrl, server.spec?.headers.orEmpty(), deviceId)
 
             val statusColor = when {
                 !server.isEnabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                deviceIdOutdated -> Color.Red
                 server.status.contains("RUNNING", ignoreCase = true) || server.status.contains("OK", ignoreCase = true) || server.tools.isNotEmpty() -> QuotaGreen
                 server.status.contains("ERROR", ignoreCase = true) || !server.error.isNullOrBlank() -> Color.Red
                 else -> ai.antigem.theme.AppColors.warning
@@ -4364,6 +4376,7 @@ private fun McpSubScreen(
             // off: no status badge, the switch shows it
             val statusLabel = when {
                 !server.isEnabled -> null
+                deviceIdOutdated -> L.settings.dialog.error
                 server.status.contains("RUNNING", ignoreCase = true) || server.status.contains("OK", ignoreCase = true) || server.tools.isNotEmpty() -> L.common.ready
                 server.status.contains("ERROR", ignoreCase = true) || !server.error.isNullOrBlank() -> L.settings.dialog.error
                 else -> server.status.removePrefix("MCP_SERVER_STATUS_").lowercase().replaceFirstChar { it.uppercase() }
@@ -4532,7 +4545,9 @@ private fun McpSubScreen(
                     }
 
                     // Error banner
-                    if (!server.error.isNullOrBlank()) {
+                    if (deviceIdOutdated) {
+                        McpDeviceIdWarning()
+                    } else if (!server.error.isNullOrBlank()) {
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -4836,6 +4851,9 @@ private fun AddEditMcpServerDialog(
     onDismiss: () -> Unit,
     onSave: (ai.antigem.domain.model.McpServerSpec, String?) -> Unit
 ) {
+    val deviceId = currentMcpDeviceId()
+    val refreshDeviceId = McpDeviceId.needsUpdate(initialSpec?.serverUrl, initialSpec?.headers.orEmpty(), deviceId)
+    val initialHeaders = initialSpec?.headers.orEmpty()
     var mode by remember {
         mutableStateOf(
             if (initialSpec?.serverUrl?.isNotBlank() == true) McpEditMode.SSE
@@ -4847,7 +4865,10 @@ private fun AddEditMcpServerDialog(
     var argsText by remember { mutableStateOf(initialSpec?.args?.joinToString(" ") ?: "") }
     var cwdText by remember { mutableStateOf(initialSpec?.cwd ?: "") }
     var serverUrl by remember { mutableStateOf(initialSpec?.serverUrl ?: "") }
-    var headersText by remember { mutableStateOf(initialSpec?.headers?.map { "${it.key}: ${it.value}" }?.joinToString("\n") ?: "") }
+    var headersText by remember {
+        val headers = if (refreshDeviceId) McpDeviceId.withCurrentHeader(initialHeaders, deviceId) else initialHeaders
+        mutableStateOf(headers.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+    }
     var envText by remember { mutableStateOf(initialSpec?.env?.map { "${it.key}=${it.value}" }?.joinToString("\n") ?: "") }
     var validationError by remember { mutableStateOf<String?>(null) }
 
@@ -5022,6 +5043,9 @@ private fun AddEditMcpServerDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (refreshDeviceId && mode != McpEditMode.STDIO) {
+                    Text(L.settings.mcpDeviceId.saveHint, style = MaterialTheme.typography.bodySmall)
+                }
                 // Mode Selector: Stdio | SSE | Raw
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -5232,13 +5256,19 @@ private fun AddEditMcpServerDialog(
                                 return@Button
                             }
                             val isDis = sObj.optBoolean("disabled", initialSpec?.disabled ?: false)
+                            if (refreshDeviceId) {
+                                val hObj = sObj.optJSONObject("headers") ?: JSONObject()
+                                hObj.keys().asSequence().filter(McpDeviceId::isHeader).toList().forEach { hObj.remove(it) }
+                                if (McpDeviceId.isAppEndpoint(sUrl)) hObj.put(McpDeviceId.HEADER, deviceId)
+                                if (hObj.length() > 0) sObj.put("headers", hObj) else sObj.remove("headers")
+                            }
                             val spec = ai.antigem.domain.model.McpServerSpec(
                                 serverName = cleanName,
                                 command = sCmd,
                                 serverUrl = sUrl,
                                 disabled = isDis
                             )
-                            onSave(spec, rawJsonText.trim())
+                            onSave(spec, if (refreshDeviceId) sObj.toString(2) else rawJsonText.trim())
                         } catch (e: Exception) {
                             validationError = L.settings.dialog.invalidJsonMessage(e.message)
                             return@Button
@@ -5300,7 +5330,7 @@ private fun AddEditMcpServerDialog(
                         val spec = ai.antigem.domain.model.McpServerSpec(
                             serverName = cleanName,
                             serverUrl = cleanUrl,
-                            headers = headersMap,
+                            headers = if (refreshDeviceId) McpDeviceId.editedHeaders(cleanUrl, headersMap, deviceId) else headersMap,
                             disabled = initialSpec?.disabled ?: false
                         )
                         onSave(spec, null)
@@ -6164,8 +6194,8 @@ private fun BackupsSubScreen(
     val backupPrefs = remember { context.getSharedPreferences(BACKUP_PREFS, Context.MODE_PRIVATE) }
     var envBackupDir by remember { mutableStateOf(backupPrefs.getString(KEY_ENV_BACKUP_DIR, null) ?: StoragePaths.defaultBackupDir) }
     var envBackupDirError by remember { mutableStateOf<String?>(null) }
-    val envBackupDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val envBackupDirPicker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri == null) return@rememberFilePickerLauncher
         val path = StoragePaths.treeUriToPath(uri)
         if (path == null) {
             envBackupDirError = L.settings.dialog.pickAFolderOnThisPhones
@@ -6929,7 +6959,7 @@ private fun ProjectsBackupRestoreDialog(
         }
     }
 
-    val filePickerLauncher = rememberLauncherForActivityResult(
+    val filePickerLauncher = rememberFilePickerLauncher(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {

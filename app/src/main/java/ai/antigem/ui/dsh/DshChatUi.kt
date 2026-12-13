@@ -545,6 +545,8 @@ fun DshBrowserDialog(backend: DshChatBackend, sessionId: String?, onDismiss: () 
 fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
     val models by backend.availableModels.collectAsState()
     val selected by backend.selectedModelId.collectAsState()
+    val isRunning by backend.isCurrentChatActivelyRunning.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val refreshing by backend.isRefreshingModels.collectAsState()
     val error by backend.modelsError.collectAsState()
     val live by backend.models.collectAsState()
@@ -613,7 +615,20 @@ fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss
                             modifier = Modifier.padding(top = 12.dp, bottom = 4.dp, start = 4.dp)
                         )
                     }
-                    items(list, key = { it.id }) { m -> DshModelRow(m, m.id == selected) { backend.selectModel(m.id); onDismiss() } }
+                    items(list, key = { it.id }) { m ->
+                        DshModelRow(m, m.id == selected) {
+                            if (isRunning) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Wait for the reply to finish or stop it to switch models",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                backend.selectModel(m.id)
+                                onDismiss()
+                            }
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))

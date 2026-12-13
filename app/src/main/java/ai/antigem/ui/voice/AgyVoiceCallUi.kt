@@ -1,5 +1,6 @@
 package ai.antigem.ui.voice
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
@@ -42,10 +43,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -55,8 +58,11 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -121,6 +127,7 @@ import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import ai.antigem.data.voice.AgyVoice
 import ai.antigem.data.voice.AgyVoiceCall
+import ai.antigem.data.voice.AgyVoiceCall.AudioOutput
 import ai.antigem.data.voice.AgyVoiceCall.Phase
 import ai.antigem.data.voice.AgyVoicePreferences
 import kotlinx.coroutines.delay
@@ -291,7 +298,7 @@ private fun CallContent(st: AgyVoiceCall.State, agentWorking: Boolean, onOpenAgy
             if (st.phase != Phase.FAILED) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                     RoundControl(if (st.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic, if (st.muted) L.common.unmute else L.common.mute, active = st.muted) { AgyVoiceCall.toggleMute() }
-                    RoundControl(if (st.speaker) Icons.Rounded.VolumeUp else Icons.Rounded.Hearing, if (st.speaker) L.voice.agyVoiceCallUi.speaker else L.voice.agyVoiceCallUi.earpiece, active = st.speaker, toggledOn = st.speaker, a11yLabel = L.voice.agyVoiceCallUi.speaker) { AgyVoiceCall.toggleSpeaker() }
+                    AudioOutputControl(st)
                     RoundControl(if (captionsOn) Icons.Rounded.ClosedCaption else Icons.Rounded.ClosedCaptionDisabled, L.voice.agyVoiceCallUi.captions, active = captionsOn, toggledOn = captionsOn) {
                         AgyVoicePreferences.setCaptions(!captionsOn)
                     }
@@ -371,10 +378,19 @@ private fun LiveDot(color: Color) {
  * where the shown [label] says the state).
  */
 @Composable
-private fun RoundControl(icon: ImageVector, label: String, active: Boolean, toggledOn: Boolean? = null, a11yLabel: String = label, onClick: () -> Unit) {
+private fun RoundControl(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    toggledOn: Boolean? = null,
+    a11yLabel: String = label,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Surface(
             onClick = onClick,
+            enabled = enabled,
             shape = CircleShape,
             color = if (active) Color.White else Color.White.copy(alpha = 0.10f),
             border = BorderStroke(1.dp, Color.White.copy(alpha = if (active) 0f else 0.10f)),
@@ -394,6 +410,80 @@ private fun RoundControl(icon: ImageVector, label: String, active: Boolean, togg
         Text(label, color = Color.White.copy(alpha = 0.7f), fontSize = 11.5.sp, maxLines = 1, modifier = Modifier.clearAndSetSemantics { })
     }
 }
+
+@Composable
+private fun AudioOutputControl(st: AgyVoiceCall.State) {
+    val context = LocalContext.current
+    val output = st.audioOutput
+    val label = output?.label ?: L.voice.agyVoiceCallUi.audioOutput
+    val speakerOn = output == AudioOutput.SPEAKER
+    val speakerToggle = st.audioOutputs.size == 2 &&
+        AudioOutput.EARPIECE in st.audioOutputs && AudioOutput.SPEAKER in st.audioOutputs
+    var showOutputs by remember { mutableStateOf(false) }
+    val selectOutput: (AudioOutput) -> Unit = { target ->
+        if (!AgyVoiceCall.selectAudioOutput(target)) {
+            Toast.makeText(context, L.voice.agyVoiceCallUi.couldntSwitchAudioOutput, Toast.LENGTH_SHORT).show()
+        }
+    }
+    Box {
+        RoundControl(
+            icon = output?.icon ?: Icons.Rounded.VolumeUp,
+            label = label,
+            active = speakerOn || (!speakerToggle && output != null),
+            toggledOn = speakerOn.takeIf { speakerToggle },
+            a11yLabel = when {
+                speakerToggle -> L.voice.agyVoiceCallUi.speaker
+                output != null -> L.voice.agyVoiceCallUi.audioOutputValue(label)
+                else -> label
+            },
+            enabled = st.inCall && st.audioOutputs.any { it != output }
+        ) {
+            if (speakerToggle) selectOutput(if (speakerOn) AudioOutput.EARPIECE else AudioOutput.SPEAKER)
+            else showOutputs = true
+        }
+        DropdownMenu(
+            expanded = showOutputs && st.inCall,
+            onDismissRequest = { showOutputs = false },
+            containerColor = Color(0xFF1C1D24),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
+        ) {
+            st.audioOutputs.forEach { option ->
+                val isActive = option == output
+                DropdownMenuItem(
+                    text = { Text(option.label) },
+                    leadingIcon = { Icon(option.icon, contentDescription = null) },
+                    trailingIcon = { if (isActive) Icon(Icons.Rounded.Check, contentDescription = null) },
+                    colors = MenuDefaults.itemColors(
+                        textColor = Color.White,
+                        leadingIconColor = Color.White.copy(alpha = 0.8f),
+                        trailingIconColor = Color.White
+                    ),
+                    modifier = Modifier.semantics { selected = isActive },
+                    onClick = {
+                        showOutputs = false
+                        if (!isActive) selectOutput(option)
+                    }
+                )
+            }
+        }
+    }
+}
+
+private val AudioOutput.label: String
+    get() = when (this) {
+        AudioOutput.EARPIECE -> L.voice.agyVoiceCallUi.earpiece
+        AudioOutput.SPEAKER -> L.voice.agyVoiceCallUi.speaker
+        AudioOutput.BLUETOOTH -> L.voice.agyVoiceCallUi.bluetooth
+        AudioOutput.HEADPHONES -> L.voice.agyVoiceCallUi.headphones
+    }
+
+private val AudioOutput.icon: ImageVector
+    get() = when (this) {
+        AudioOutput.EARPIECE -> Icons.Rounded.Hearing
+        AudioOutput.SPEAKER -> Icons.Rounded.VolumeUp
+        AudioOutput.BLUETOOTH -> Icons.Rounded.Bluetooth
+        AudioOutput.HEADPHONES -> Icons.Rounded.Headphones
+    }
 
 // ------------------------------------------------------------------------------------------------ orb
 
@@ -1005,7 +1095,7 @@ fun AgyVoiceFloatingPanel(
                     Spacer(Modifier.height(10.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                         RoundControl(if (st.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic, if (st.muted) L.common.unmute else L.common.mute, active = st.muted) { AgyVoiceCall.toggleMute() }
-                        RoundControl(if (st.speaker) Icons.Rounded.VolumeUp else Icons.Rounded.Hearing, if (st.speaker) L.voice.agyVoiceCallUi.speaker else L.voice.agyVoiceCallUi.earpiece, active = st.speaker, toggledOn = st.speaker, a11yLabel = L.voice.agyVoiceCallUi.speaker) { AgyVoiceCall.toggleSpeaker() }
+                        AudioOutputControl(st)
                         RoundControl(if (captionsOn) Icons.Rounded.ClosedCaption else Icons.Rounded.ClosedCaptionDisabled, L.voice.agyVoiceCallUi.captions, active = captionsOn, toggledOn = captionsOn) {
                             AgyVoicePreferences.setCaptions(!captionsOn)
                         }

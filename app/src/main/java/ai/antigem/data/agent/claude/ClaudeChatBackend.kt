@@ -710,6 +710,43 @@ class ClaudeChatBackend(
         switchProvider(sw.modelId)
     }
 
+    /** Headless model switch (Teams): applies [modelId] directly, restarting on another provider without a UI confirmation dialog. */
+    fun selectModelDirect(modelId: String) {
+        val target = modelId.ifBlank { "default" }
+        val previous = _selectedModelId.value
+        if (providerOf(target) != providerOf(previous)) {
+            switchProvider(target)
+            return
+        }
+        val sameProvider = providerOf(target)
+        if (sameProvider.isNotEmpty()) {
+            val p = _providers.value.find { it.id == sameProvider }
+            if (p != null && p.limitsOf(rawModel(target)) != p.limitsOf(rawModel(previous))) {
+                switchProvider(target)
+                return
+            }
+        }
+        controlsTouched = true
+        setSelectedModel(target)
+        val levels = _modelInfos.value.find { it.value == target }?.supportedEffortLevels.orEmpty()
+        if (_effort.value != null && levels.isNotEmpty() && _effort.value !in levels) setEffort(null)
+        applyControl(
+            live = ClaudeControlRequestBody(subtype = "set_model", model = rawModel(target)),
+            spawn = BridgeConfigFrame(model = target),
+            what = L.agent.claudeChatBackend.model,
+            revert = { setSelectedModel(previous) },
+            configureLive = true
+        )
+    }
+
+    /** Updates the Teams persona/tools frame for this chat (and sends it immediately if the socket is already open). */
+    fun updateTeamSetup(setup: CrewSpawnFrame) {
+        teamSetup = setup
+        backendScope.launch(worker) {
+            if (socket != null) send(ClaudeJson.encodeToString(BridgeConfigFrame(crew = setup)))
+        }
+    }
+
     fun cancelProviderSwitch() {
         _pendingProviderSwitch.value = null
     }
@@ -1264,9 +1301,13 @@ class ClaudeChatBackend(
             "mcp" -> if (arg.isBlank()) ClaudeAppCommand.Mcp else null
             "config" -> if (arg.isBlank()) ClaudeAppCommand.Settings else null
             "clear", "new" -> ClaudeAppCommand.NewChat
-            "model" -> if (arg.isBlank()) ClaudeAppCommand.ModelPicker else {
-                selectModel(arg)
-                ClaudeAppCommand.Done(L.agent.claudeChatBackend.modelSetToArg(arg))
+            "model" -> when {
+                arg.isBlank() -> ClaudeAppCommand.ModelPicker
+                _isTurnActive.value -> ClaudeAppCommand.Done("Wait for the reply to finish or stop it to switch models")
+                else -> {
+                    selectModel(arg)
+                    ClaudeAppCommand.Done(L.agent.claudeChatBackend.modelSetToArg(arg))
+                }
             }
             "effort" -> when {
                 arg.isBlank() -> ClaudeAppCommand.ModelPicker

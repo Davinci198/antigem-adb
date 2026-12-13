@@ -7,7 +7,7 @@ import ai.antigem.ui.components.toggleRowSemantics
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
+import ai.antigem.ui.components.rememberFilePickerLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -380,7 +380,7 @@ internal fun ServersSubScreen(
     LaunchedEffect(hasUnsavedChanges) { onUnsavedChanged(hasUnsavedChanges) }
     DisposableEffect(Unit) { onDispose { onUnsavedChanged(false) } }
 
-    val keyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val keyPicker = rememberFilePickerLauncher(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val text = runCatching {
                 context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
@@ -582,16 +582,15 @@ internal fun ServersSubScreen(
         AlertDialog(
             onDismissRequest = { confirmNewPhoneKey = false },
             title = { Text(L.settings.serversSettings.makeANewKey, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-            text = { Text(L.settings.serversSettings.theAntigemMcpServersYouAdded, fontSize = 13.5.sp) },
+            text = { Text(L.settings.serversSettings.newKeyMcpWarning, fontSize = 13.5.sp) },
             confirmButton = {
                 Button(
                     onClick = {
                         confirmNewPhoneKey = false
                         ai.antigem.data.remote.LocalServerAuth.rotate(context)
-                        // what the app hands the key to itself follows; the agents' MCP servers are left for the user to add again
                         coroutineScope.launch(Dispatchers.IO) { runCatching { ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context) } }
                         ai.antigem.ui.browser.BrowserExtensionManager.instance.restartHost()
-                        Toast.makeText(context, L.settings.serversSettings.newKeyMadeRemoveTheAntigem, Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, L.settings.serversSettings.newKeyMcpRepair, Toast.LENGTH_LONG).show()
                     },
                     shape = RoundedCornerShape(8.dp)
                 ) { Text(L.settings.serversSettings.makeNewKey, fontWeight = FontWeight.Bold) }
