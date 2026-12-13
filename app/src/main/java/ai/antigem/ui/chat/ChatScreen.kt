@@ -248,22 +248,16 @@ private fun pacedMessages(
  * and below: Android's own file picker, because many galleries on those phones ignore "pick several" and return one
  * image; the file picker always allows several (long-press the first, then tap more).
  */
-private fun pickImagesIntent(input: String): Intent =
-    if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.P) {
-        Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(input)
-            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-    } else {
-        // what ActivityResultContracts.GetMultipleContents sends (the gallery, any app offering images)
-        Intent(Intent.ACTION_GET_CONTENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(input)
-            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-    }
-
 private class PickImagesContract : ActivityResultContracts.GetMultipleContents() {
-    override fun createIntent(context: android.content.Context, input: String): Intent = pickImagesIntent(input)
+    override fun createIntent(context: android.content.Context, input: String): Intent =
+        if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.P) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(input)
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        } else {
+            super.createIntent(context, input)
+        }
 }
 
 /**
@@ -4537,7 +4531,7 @@ fun ChatScreen(
     if (showAttachmentSelector) {
         AttachmentSelectorBottomSheet(
             // checked before they start: a phone with no gallery and no file picker shows a line, it does not crash (#298)
-            onPickImage = { DocumentPicker.launch(context, photoPickerLauncher, pickImagesIntent("image/*"), "image/*") },
+            onPickImage = { DocumentPicker.launch(context, photoPickerLauncher, PickImagesContract(), "image/*") },
             onTakePhoto = onTakePhotoClick,
             onPickFile = { filePickerLauncher.launchGetMultipleContents(context, "*/*") },
             onPickFromFiles = { showAttachFromFiles = true },

@@ -1,6 +1,7 @@
 package ai.antigem.ui.settings
 
 import ai.antigem.i18n.L
+import ai.antigem.ui.components.launchPickVisualMedia
 import ai.antigem.ui.settings.search.searchableSetting
 import ai.antigem.theme.ChatWallpaper
 import ai.antigem.theme.ClaudeTerracotta
@@ -69,7 +70,9 @@ fun ChatWallpaperCard(cardBg: Color) {
             }
         }
     }
-    fun choosePicture() = pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    // a phone with no photo picker makes this contract fall back to an OPEN_DOCUMENT picker, which can be missing
+    // altogether (issue #298): launchPickVisualMedia asks the contract's own intent first
+    fun choosePicture() = pick.launchPickVisualMedia(context, PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
 
     Surface(
         shape = RoundedCornerShape(12.dp),
