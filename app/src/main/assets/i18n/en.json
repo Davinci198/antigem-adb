@@ -11617,7 +11617,9 @@
     "opencode.settings.timeoutSecondsTag": " · {seconds}s timeout",
     "claude.providers.responseTimeoutHint": "Sets API_TIMEOUT_MS for new and restarted Claude chats. Custom providers without their own timeout inherit this value.",
     "codex.providers.responseTimeoutHint": "Default stream idle timeout for custom providers that leave theirs blank. Built-in ChatGPT/OpenAI chats always use Codex's own 5-minute limit.",
-    "dsh.providers.responseTimeoutHint": "Default stream idle timeout for built-in API providers (OpenRouter, NVIDIA, OpenAI…) and custom providers without their own limit. Applies on the next idle restart."
+    "dsh.providers.responseTimeoutHint": "Default stream idle timeout for built-in API providers (OpenRouter, NVIDIA, OpenAI…) and custom providers without their own limit. Applies on the next idle restart.",
+    "common.noAppOnThisPhoneCan": "No app on this phone can pick a file.",
+    "common.theFilesAppIsTurnedOff": "The Files app is turned off on this phone. Turn it on again in Settings → Apps, then try again."
   },
   "notes": {
     "settings.language.aiOff": "Segmented button: the agent picks its reply language",
