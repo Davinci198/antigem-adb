@@ -11617,7 +11617,8 @@
     "opencode.settings.timeoutSecondsTag": " · {seconds}s timeout",
     "claude.providers.responseTimeoutHint": "Sets API_TIMEOUT_MS for new and restarted Claude chats. Custom providers without their own timeout inherit this value.",
     "codex.providers.responseTimeoutHint": "Default stream idle timeout for custom providers that leave theirs blank. Built-in ChatGPT/OpenAI chats always use Codex's own 5-minute limit.",
-    "dsh.providers.responseTimeoutHint": "Default stream idle timeout for built-in API providers (OpenRouter, NVIDIA, OpenAI…) and custom providers without their own limit. Applies on the next idle restart."
+    "dsh.providers.responseTimeoutHint": "Default stream idle timeout for built-in API providers (OpenRouter, NVIDIA, OpenAI…) and custom providers without their own limit. Applies on the next idle restart.",
+    "teams.screen.couldNotReadTheDatabaseKept": "Teams could not read its database and started a new one. The old file was kept as {name}."
   },
   "notes": {
     "settings.language.aiOff": "Segmented button: the agent picks its reply language",

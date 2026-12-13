@@ -88,7 +88,10 @@ object TeamCore {
             runCatching { reload(); refreshHidden() }.onFailure { Log.w(TAG, "load: ${it.message}") }
             ai.antigem.data.teams.mail.Scheduler.start()
             ai.antigem.data.teams.mail.Scheduler.kick()
-            ai.antigem.data.teams.safety.TeamNeeds.reload()
+            // a storage error in one part of Teams must not take the whole screen down with it (issue #299:
+            // this is the first Teams read after launch, and it used to be the call that crashed the app)
+            runCatching { ai.antigem.data.teams.safety.TeamNeeds.reload() }
+                .onFailure { Log.w(TAG, "needs: ${it.message}") }
             ai.antigem.data.teams.safety.Broker.start()
             // routines the user set: the next one's time wakes the clock while AntiGem runs in the background
             runCatching { ai.antigem.data.teams.timers.RoutineAlarm.schedule(app) }

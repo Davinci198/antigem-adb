@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import ai.antigem.data.db.SafeSqlite
 import ai.antigem.data.teams.TeamSession
 import ai.antigem.domain.model.AgentKind
 import java.io.File
@@ -14,7 +15,15 @@ import java.io.File
  * sessions, tasks, life log, signals, growth, needs, routines, activity, usage). Schema: docs/teams/10-storage-and-tools.md.
  * Android's own SQLite, no extra library. The file lives in `~/.antigem/teams/` next to the Markdown files.
  */
-class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, VERSION) {
+class TeamsDb(context: Context, private val file: File) : SQLiteOpenHelper(context, file.absolutePath, null, VERSION) {
+
+    /**
+     * Every read and write goes through [SafeSqlite], which is Android's own open plus a way out of a storage error:
+     * issue #299 was a `SQLITE_IOERR_DELETE` (a sidecar file the app may not delete) thrown at the first Teams read
+     * after launch, and it crashed the app. See [ai.antigem.data.db.SafeSqlite] for what happens then.
+     */
+    private val readable get() = SafeSqlite.getReadable(this)
+    private val writable get() = SafeSqlite.getWritable(this)
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.enableWriteAheadLogging()
@@ -61,7 +70,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     // ------------------------------------------------------------------ sessions
 
     fun putSession(s: TeamSession) {
-        writableDatabase.insertWithOnConflict("sessions", null, ContentValues().apply {
+        writable.insertWithOnConflict("sessions", null, ContentValues().apply {
             put("id", s.id); put("memberId", s.memberId); put("agent", s.agent.name); put("nativeChatId", s.nativeChatId)
             put("place", s.place); put("chatId", s.chatId); put("taskId", s.taskId); put("title", s.title)
             put("listed", if (s.listed) 1 else 0); put("setupHash", s.setupHash); put("contextTokens", s.contextTokens)
@@ -72,22 +81,22 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
 
     fun sessions(memberId: String? = null, includeArchived: Boolean = false): List<TeamSession> {
         val where = listOfNotNull(memberId?.let { "memberId = ?" }, if (includeArchived) null else "archived = 0").joinToString(" AND ")
-        return readableDatabase.query("sessions", null, where.ifEmpty { null }, memberId?.let { arrayOf(it) }, null, null, "createdAt DESC")
+        return readable.query("sessions", null, where.ifEmpty { null }, memberId?.let { arrayOf(it) }, null, null, "createdAt DESC")
             .use { c -> generateSequence { if (c.moveToNext()) sessionOf(c) else null }.toList() }
     }
 
     fun session(id: String): TeamSession? =
-        readableDatabase.query("sessions", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) sessionOf(c) else null }
+        readable.query("sessions", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) sessionOf(c) else null }
 
     fun sessionByNative(nativeChatId: String): TeamSession? =
-        readableDatabase.query("sessions", null, "nativeChatId = ?", arrayOf(nativeChatId), null, null, null)
+        readable.query("sessions", null, "nativeChatId = ?", arrayOf(nativeChatId), null, null, null)
             .use { c -> if (c.moveToNext()) sessionOf(c) else null }
 
     /** Every native chat id Teams owns (archived ones too: they stay out of the chat list). */
     fun allNativeIds(): Pair<Set<String>, Set<String>> {
         val all = HashSet<String>()
         val listed = HashSet<String>()
-        readableDatabase.rawQuery("SELECT nativeChatId, listed, archived FROM sessions", null).use { c ->
+        readable.rawQuery("SELECT nativeChatId, listed, archived FROM sessions", null).use { c ->
             while (c.moveToNext()) {
                 all += c.getString(0)
                 if (c.getInt(1) == 1 && c.getInt(2) == 0) listed += c.getString(0)
@@ -99,14 +108,14 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     /** Native chat id → member id of the DMs the user opened (listed, not archived): the chat list shows their faces. */
     fun listedMembers(): Map<String, String> {
         val out = HashMap<String, String>()
-        readableDatabase.rawQuery("SELECT nativeChatId, memberId FROM sessions WHERE listed = 1 AND archived = 0", null).use { c ->
+        readable.rawQuery("SELECT nativeChatId, memberId FROM sessions WHERE listed = 1 AND archived = 0", null).use { c ->
             while (c.moveToNext()) out[c.getString(0)] = c.getString(1)
         }
         return out
     }
 
     fun deleteSessionsOf(memberId: String) {
-        writableDatabase.delete("sessions", "memberId = ?", arrayOf(memberId))
+        writable.delete("sessions", "memberId = ?", arrayOf(memberId))
     }
 
     private fun sessionOf(c: Cursor) = TeamSession(
@@ -121,7 +130,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     // ------------------------------------------------------------------ chats and lines (docs/teams/03-conversations.md)
 
     fun putChat(c: ai.antigem.data.teams.TeamChat) {
-        writableDatabase.insertWithOnConflict("chats", null, ContentValues().apply {
+        writable.insertWithOnConflict("chats", null, ContentValues().apply {
             put("id", c.id); put("kind", c.kind); put("title", c.title); put("memberIds", c.memberIds.joinToString(","))
             put("hostId", c.hostId); put("teamId", c.teamId); put("mutedUntil", c.mutedUntil); put("notifyMode", c.notifyMode)
             put("lastReadSeq", c.lastReadSeq); put("holds", c.holds.joinToString(","))
@@ -130,14 +139,14 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     }
 
     fun chats(): List<ai.antigem.data.teams.TeamChat> =
-        readableDatabase.query("chats", null, null, null, null, null, "updatedAt DESC").use { c -> generateSequence { if (c.moveToNext()) chatOf(c) else null }.toList() }
+        readable.query("chats", null, null, null, null, null, "updatedAt DESC").use { c -> generateSequence { if (c.moveToNext()) chatOf(c) else null }.toList() }
 
     fun chat(id: String): ai.antigem.data.teams.TeamChat? =
-        readableDatabase.query("chats", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) chatOf(c) else null }
+        readable.query("chats", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) chatOf(c) else null }
 
     fun deleteChat(id: String) {
-        writableDatabase.delete("lines", "chatId = ?", arrayOf(id))
-        writableDatabase.delete("chats", "id = ?", arrayOf(id))
+        writable.delete("lines", "chatId = ?", arrayOf(id))
+        writable.delete("chats", "id = ?", arrayOf(id))
     }
 
     private fun chatOf(c: Cursor) = ai.antigem.data.teams.TeamChat(
@@ -149,7 +158,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     )
 
     /** Appends a line; returns its seq. */
-    fun addLine(l: ai.antigem.data.teams.ChatLine): Long = writableDatabase.insert("lines", null, ContentValues().apply {
+    fun addLine(l: ai.antigem.data.teams.ChatLine): Long = writable.insert("lines", null, ContentValues().apply {
         put("chatId", l.chatId); put("speaker", l.speaker); put("text", l.text); l.replyTo?.let { put("replyTo", it) }
         put("mentions", l.mentions.joinToString(",")); put("digest", l.digest); put("taskRef", l.taskRef); put("reactions", l.reactions)
         put("level", l.level); l.round?.let { put("round", it) }; put("createdAt", l.createdAt)
@@ -157,15 +166,15 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
 
     /** Lines of [chatId] after [afterSeq], oldest first (at most [limit] of the newest). */
     fun lines(chatId: String, afterSeq: Long = 0, limit: Int = 500): List<ai.antigem.data.teams.ChatLine> =
-        readableDatabase.rawQuery("SELECT * FROM lines WHERE chatId = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
+        readable.rawQuery("SELECT * FROM lines WHERE chatId = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
             arrayOf(chatId, afterSeq.toString(), limit.toString())).use { c -> generateSequence { if (c.moveToNext()) lineOf(c) else null }.toList() }.reversed()
 
     fun lastLineSeq(chatId: String): Long =
-        readableDatabase.rawQuery("SELECT MAX(seq) FROM lines WHERE chatId = ?", arrayOf(chatId)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
+        readable.rawQuery("SELECT MAX(seq) FROM lines WHERE chatId = ?", arrayOf(chatId)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
 
     /** Lines for the user (level ≥ 1) after [afterSeq]: the unread count of a chat. */
     fun unreadFor(chatId: String, afterSeq: Long): Int =
-        readableDatabase.rawQuery("SELECT COUNT(*) FROM lines WHERE chatId = ? AND seq > ? AND level >= 1 AND speaker != 'user'",
+        readable.rawQuery("SELECT COUNT(*) FROM lines WHERE chatId = ? AND seq > ? AND level >= 1 AND speaker != 'user'",
             arrayOf(chatId, afterSeq.toString())).use { c -> if (c.moveToNext()) c.getInt(0) else 0 }
 
     private fun lineOf(c: Cursor) = ai.antigem.data.teams.ChatLine(
@@ -177,22 +186,22 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     )
 
     fun line(seq: Long): ai.antigem.data.teams.ChatLine? =
-        readableDatabase.rawQuery("SELECT * FROM lines WHERE seq = ?", arrayOf(seq.toString())).use { c -> if (c.moveToNext()) lineOf(c) else null }
+        readable.rawQuery("SELECT * FROM lines WHERE seq = ?", arrayOf(seq.toString())).use { c -> if (c.moveToNext()) lineOf(c) else null }
 
     /** The user's reaction on a line: "up", "down" or null. */
     fun setReaction(seq: Long, reaction: String?) {
-        writableDatabase.update("lines", ContentValues().apply { if (reaction == null) putNull("reactions") else put("reactions", reaction) },
+        writable.update("lines", ContentValues().apply { if (reaction == null) putNull("reactions") else put("reactions", reaction) },
             "seq = ?", arrayOf(seq.toString()))
     }
 
     fun updateLineText(seq: Long, text: String, level: Int? = null) {
-        writableDatabase.update("lines", ContentValues().apply { put("text", text); level?.let { put("level", it) } }, "seq = ?", arrayOf(seq.toString()))
+        writable.update("lines", ContentValues().apply { put("text", text); level?.let { put("level", it) } }, "seq = ?", arrayOf(seq.toString()))
     }
 
     // ------------------------------------------------------------------ tasks (docs/teams/04-tasks.md)
 
     fun putTask(t: ai.antigem.data.teams.TeamTask) {
-        writableDatabase.insertWithOnConflict("tasks", null, ContentValues().apply {
+        writable.insertWithOnConflict("tasks", null, ContentValues().apply {
             put("id", t.id); put("num", t.num); put("title", t.title); put("brief", t.brief); put("doneWhen", t.doneWhen)
             put("owner", t.owner); put("team", t.team); put("requester", t.requester); put("requesterSession", t.requesterSession)
             put("cardChat", t.cardChat); t.cardSeq?.let { put("cardSeq", it) }; put("parent", t.parent); put("rootId", t.rootId)
@@ -206,17 +215,17 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     }
 
     fun task(id: String): ai.antigem.data.teams.TeamTask? =
-        readableDatabase.query("tasks", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) taskOf(c) else null }
+        readable.query("tasks", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) taskOf(c) else null }
 
     fun taskByNum(num: Int): ai.antigem.data.teams.TeamTask? =
-        readableDatabase.query("tasks", null, "num = ?", arrayOf(num.toString()), null, null, null).use { c -> if (c.moveToNext()) taskOf(c) else null }
+        readable.query("tasks", null, "num = ?", arrayOf(num.toString()), null, null, null).use { c -> if (c.moveToNext()) taskOf(c) else null }
 
     fun tasks(where: String? = null, args: Array<String>? = null, limit: Int = 500): List<ai.antigem.data.teams.TeamTask> =
-        readableDatabase.query("tasks", null, where, args, null, null, "updatedAt DESC", limit.toString()).use { c ->
+        readable.query("tasks", null, where, args, null, null, "updatedAt DESC", limit.toString()).use { c ->
             generateSequence { if (c.moveToNext()) taskOf(c) else null }.toList()
         }
 
-    fun nextTaskNum(): Int = readableDatabase.rawQuery("SELECT MAX(num) FROM tasks", null).use { c -> if (c.moveToNext()) c.getInt(0) + 1 else 1 }
+    fun nextTaskNum(): Int = readable.rawQuery("SELECT MAX(num) FROM tasks", null).use { c -> if (c.moveToNext()) c.getInt(0) + 1 else 1 }
 
     private fun taskOf(c: Cursor) = ai.antigem.data.teams.TeamTask(
         id = c.str("id"), num = c.int("num"), title = c.str("title"), brief = c.str("brief"), doneWhen = c.strOrNull("doneWhen"),
@@ -234,7 +243,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     // ------------------------------------------------------------------ needs you, allow rules, usage (Phase 4)
 
     fun putNeed(id: String, kind: String, memberId: String?, taskId: String?, chatId: String?, payload: String, level: Int) {
-        writableDatabase.insertWithOnConflict("needs", null, ContentValues().apply {
+        writable.insertWithOnConflict("needs", null, ContentValues().apply {
             put("id", id); put("kind", kind); put("memberId", memberId); put("taskId", taskId); put("chatId", chatId)
             put("payload", payload); put("level", level); put("createdAt", System.currentTimeMillis())
         }, SQLiteDatabase.CONFLICT_IGNORE)
@@ -242,44 +251,44 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
 
     /** Open needs: (id, kind, memberId, taskId, chatId, payload, level, createdAt). */
     fun openNeeds(): List<Array<Any?>> =
-        readableDatabase.rawQuery("SELECT id, kind, memberId, taskId, chatId, payload, level, createdAt FROM needs WHERE resolvedAt IS NULL ORDER BY createdAt", null).use { c ->
+        readable.rawQuery("SELECT id, kind, memberId, taskId, chatId, payload, level, createdAt FROM needs WHERE resolvedAt IS NULL ORDER BY createdAt", null).use { c ->
             generateSequence { if (c.moveToNext()) arrayOf<Any?>(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), c.getInt(6), c.getLong(7)) else null }.toList()
         }
 
     fun resolveNeed(id: String) {
-        writableDatabase.update("needs", ContentValues().apply { put("resolvedAt", System.currentTimeMillis()) }, "id = ?", arrayOf(id))
+        writable.update("needs", ContentValues().apply { put("resolvedAt", System.currentTimeMillis()) }, "id = ?", arrayOf(id))
     }
 
     fun addAllow(memberId: String, key: String) {
-        writableDatabase.insertWithOnConflict("allow", null, ContentValues().apply {
+        writable.insertWithOnConflict("allow", null, ContentValues().apply {
             put("memberId", memberId); put("key", key); put("createdAt", System.currentTimeMillis())
         }, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
     fun allowKeys(memberId: String): Set<String> =
-        readableDatabase.rawQuery("SELECT key FROM allow WHERE memberId = ?", arrayOf(memberId)).use { c ->
+        readable.rawQuery("SELECT key FROM allow WHERE memberId = ?", arrayOf(memberId)).use { c ->
             generateSequence { if (c.moveToNext()) c.getString(0) else null }.toSet()
         }
 
     fun allowRules(): List<Pair<String, String>> =
-        readableDatabase.rawQuery("SELECT memberId, key FROM allow ORDER BY createdAt", null).use { c ->
+        readable.rawQuery("SELECT memberId, key FROM allow ORDER BY createdAt", null).use { c ->
             generateSequence { if (c.moveToNext()) c.getString(0) to c.getString(1) else null }.toList()
         }
 
     fun removeAllow(memberId: String, key: String) {
-        writableDatabase.delete("allow", "memberId = ? AND key = ?", arrayOf(memberId, key))
+        writable.delete("allow", "memberId = ? AND key = ?", arrayOf(memberId, key))
     }
 
     /** Member turns since [since] (all, and those not the user's own work: place != dm). */
     fun turnsSince(since: Long): Pair<Int, Int> =
-        readableDatabase.rawQuery("SELECT COUNT(*), SUM(CASE WHEN place = 'free' THEN 1 ELSE 0 END) FROM usage WHERE at >= ?", arrayOf(since.toString())).use { c ->
+        readable.rawQuery("SELECT COUNT(*), SUM(CASE WHEN place = 'free' THEN 1 ELSE 0 END) FROM usage WHERE at >= ?", arrayOf(since.toString())).use { c ->
             if (c.moveToNext()) c.getInt(0) to c.getInt(1) else 0 to 0
         }
 
     // ------------------------------------------------------------------ letters (docs/teams/02-runtime.md § Letters)
 
     fun addLetter(l: ai.antigem.data.teams.Letter) {
-        writableDatabase.insertWithOnConflict("letters", null, ContentValues().apply {
+        writable.insertWithOnConflict("letters", null, ContentValues().apply {
             put("id", l.id); put("toMember", l.to); put("kind", l.kind); put("chatId", l.chatId); put("taskId", l.taskId)
             put("fromWho", l.from); put("text", l.text); put("refs", l.replyToSession); put("priority", l.priority); put("rootId", l.rootId)
             put("createdAt", l.createdAt)
@@ -288,7 +297,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
 
     /** Letters not delivered yet, oldest first. */
     fun pendingLetters(): List<ai.antigem.data.teams.Letter> =
-        readableDatabase.query("letters", null, "deliveredAt IS NULL", null, null, null, "createdAt ASC").use { c ->
+        readable.query("letters", null, "deliveredAt IS NULL", null, null, null, "createdAt ASC").use { c ->
             generateSequence {
                 if (!c.moveToNext()) null else ai.antigem.data.teams.Letter(
                     id = c.str("id"), to = c.str("toMember"), kind = c.str("kind"), chatId = c.strOrNull("chatId"), taskId = c.strOrNull("taskId"),
@@ -299,20 +308,20 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
         }
 
     fun updateLetterText(id: String, text: String) {
-        writableDatabase.update("letters", ContentValues().apply { put("text", text) }, "id = ?", arrayOf(id))
+        writable.update("letters", ContentValues().apply { put("text", text) }, "id = ?", arrayOf(id))
     }
 
     fun markDelivered(ids: Collection<String>) {
         val now = System.currentTimeMillis()
-        ids.forEach { writableDatabase.update("letters", ContentValues().apply { put("deliveredAt", now) }, "id = ?", arrayOf(it)) }
+        ids.forEach { writable.update("letters", ContentValues().apply { put("deliveredAt", now) }, "id = ?", arrayOf(it)) }
     }
 
     fun dropLettersOf(memberId: String) {
-        writableDatabase.delete("letters", "toMember = ? AND deliveredAt IS NULL", arrayOf(memberId))
+        writable.delete("letters", "toMember = ? AND deliveredAt IS NULL", arrayOf(memberId))
     }
 
     fun activity(limit: Int = 200): List<Pair<Long, String>> =
-        readableDatabase.rawQuery("SELECT at, text FROM activity ORDER BY seq DESC LIMIT ?", arrayOf(limit.toString())).use { c ->
+        readable.rawQuery("SELECT at, text FROM activity ORDER BY seq DESC LIMIT ?", arrayOf(limit.toString())).use { c ->
             generateSequence { if (c.moveToNext()) c.getLong(0) to c.getString(1) else null }.toList()
         }
 
@@ -320,7 +329,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
 
     /** One life-log line ([place] = where, in words); returns its seq. */
     fun addLife(memberId: String, place: String, text: String, sessionId: String? = null, at: Long = System.currentTimeMillis()): Long =
-        writableDatabase.insert("life", null, ContentValues().apply {
+        writable.insert("life", null, ContentValues().apply {
             put("memberId", memberId); put("at", at); put("place", place); put("text", text); put("sessionId", sessionId)
         })
 
@@ -328,7 +337,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
 
     /** The member's life lines after [afterSeq] (oldest first), at most [limit] of the newest, leaving out [exceptSession]'s. */
     fun lifeSince(memberId: String, afterSeq: Long, limit: Int = 50, exceptSession: String? = null): List<LifeLine> =
-        readableDatabase.rawQuery(
+        readable.rawQuery(
             "SELECT seq, at, place, text, sessionId FROM life WHERE memberId = ? AND seq > ? AND (sessionId IS NULL OR sessionId != ?) " +
                 "ORDER BY seq DESC LIMIT ?",
             arrayOf(memberId, afterSeq.toString(), exceptSession ?: "", limit.toString())
@@ -337,17 +346,17 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
         }.reversed()
 
     fun lastLifeSeq(memberId: String): Long =
-        readableDatabase.rawQuery("SELECT MAX(seq) FROM life WHERE memberId = ?", arrayOf(memberId)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
+        readable.rawQuery("SELECT MAX(seq) FROM life WHERE memberId = ?", arrayOf(memberId)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
 
     fun addActivity(kind: String, text: String, memberId: String? = null, teamId: String? = null, chatId: String? = null, taskId: String? = null) {
-        writableDatabase.insert("activity", null, ContentValues().apply {
+        writable.insert("activity", null, ContentValues().apply {
             put("at", System.currentTimeMillis()); put("kind", kind); put("text", text)
             put("memberId", memberId); put("teamId", teamId); put("chatId", chatId); put("taskId", taskId)
         })
     }
 
     fun addUsage(turnId: String, memberId: String, place: String, tokensIn: Long, tokensOut: Long, tokensCached: Long, cost: Double?) {
-        writableDatabase.insert("usage", null, ContentValues().apply {
+        writable.insert("usage", null, ContentValues().apply {
             put("turnId", turnId); put("memberId", memberId); put("place", place); put("tokensIn", tokensIn)
             put("tokensOut", tokensOut); put("tokensCached", tokensCached); cost?.let { put("cost", it) }; put("at", System.currentTimeMillis())
         })
@@ -356,7 +365,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     // ------------------------------------------------------------------ routines (docs/teams/04-tasks.md § Recurring)
 
     fun putRoutine(r: ai.antigem.data.teams.Routine) {
-        writableDatabase.insertWithOnConflict("routines", null, ContentValues().apply {
+        writable.insertWithOnConflict("routines", null, ContentValues().apply {
             put("id", r.id); put("memberId", r.memberId); put("title", r.title); put("schedule", r.schedule); put("instructions", r.instructions)
             put("postTo", r.postTo); put("notify", if (r.notify) 1 else 0); put("alsoAtNight", if (r.alsoAtNight) 1 else 0)
             put("paused", if (r.paused) 1 else 0); put("lastRunAt", r.lastRunAt); put("nextRunAt", r.nextRunAt); put("stats", r.stats)
@@ -365,13 +374,13 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     }
 
     fun routines(): List<ai.antigem.data.teams.Routine> =
-        readableDatabase.query("routines", null, null, null, null, null, "createdAt ASC").use { c -> generateSequence { if (c.moveToNext()) routineOf(c) else null }.toList() }
+        readable.query("routines", null, null, null, null, null, "createdAt ASC").use { c -> generateSequence { if (c.moveToNext()) routineOf(c) else null }.toList() }
 
     fun routine(id: String): ai.antigem.data.teams.Routine? =
-        readableDatabase.query("routines", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) routineOf(c) else null }
+        readable.query("routines", null, "id = ?", arrayOf(id), null, null, null).use { c -> if (c.moveToNext()) routineOf(c) else null }
 
     fun deleteRoutine(id: String) {
-        writableDatabase.delete("routines", "id = ?", arrayOf(id))
+        writable.delete("routines", "id = ?", arrayOf(id))
     }
 
     private fun routineOf(c: Cursor) = ai.antigem.data.teams.Routine(
@@ -387,26 +396,26 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
                       val lineSeq: Long?, val data: String?, val at: Long)
 
     fun addSignal(kind: String, memberId: String, otherId: String? = null, taskId: String? = null, lineSeq: Long? = null, data: String? = null): Long =
-        writableDatabase.insert("signals", null, ContentValues().apply {
+        writable.insert("signals", null, ContentValues().apply {
             put("kind", kind); put("memberId", memberId); put("otherId", otherId); put("taskId", taskId)
             lineSeq?.let { put("lineSeq", it) }; put("data", data); put("at", System.currentTimeMillis())
         })
 
     /** Signals about [memberId] after [afterId], oldest first. */
     fun signalsOf(memberId: String, afterId: Long = 0, limit: Int = 200): List<Signal> =
-        readableDatabase.rawQuery("SELECT id, kind, memberId, otherId, taskId, lineSeq, data, at FROM signals WHERE memberId = ? AND id > ? ORDER BY id DESC LIMIT ?",
+        readable.rawQuery("SELECT id, kind, memberId, otherId, taskId, lineSeq, data, at FROM signals WHERE memberId = ? AND id > ? ORDER BY id DESC LIMIT ?",
             arrayOf(memberId, afterId.toString(), limit.toString())).use { c -> generateSequence { if (c.moveToNext()) signalOf(c) else null }.toList() }.reversed()
 
     fun signalsOfKinds(kinds: Collection<String>, limit: Int = 5_000): List<Signal> {
         if (kinds.isEmpty()) return emptyList()
         val q = kinds.joinToString(",") { "?" }
-        return readableDatabase.rawQuery("SELECT id, kind, memberId, otherId, taskId, lineSeq, data, at FROM signals WHERE kind IN ($q) ORDER BY id DESC LIMIT $limit",
+        return readable.rawQuery("SELECT id, kind, memberId, otherId, taskId, lineSeq, data, at FROM signals WHERE kind IN ($q) ORDER BY id DESC LIMIT $limit",
             kinds.toTypedArray()).use { c -> generateSequence { if (c.moveToNext()) signalOf(c) else null }.toList() }
     }
 
     fun deleteLineSignals(lineSeq: Long, kinds: Collection<String>) {
         val q = kinds.joinToString(",") { "?" }
-        writableDatabase.delete("signals", "lineSeq = ? AND kind IN ($q)", arrayOf(lineSeq.toString()) + kinds.toTypedArray())
+        writable.delete("signals", "lineSeq = ? AND kind IN ($q)", arrayOf(lineSeq.toString()) + kinds.toTypedArray())
     }
 
     private fun signalOf(c: Cursor) = Signal(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4),
@@ -417,36 +426,36 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
                          val because: String?, val at: Long, val undoneAt: Long?)
 
     fun addGrowth(memberId: String, file: String, op: String, before: String?, after: String?, because: String?): Long =
-        writableDatabase.insert("growth", null, ContentValues().apply {
+        writable.insert("growth", null, ContentValues().apply {
             put("memberId", memberId); put("file", file); put("op", op); put("before", before); put("after", after)
             put("because", because); put("at", System.currentTimeMillis())
         })
 
     fun growthOf(memberId: String, limit: Int = 200): List<GrowthRow> =
-        readableDatabase.rawQuery("SELECT id, memberId, file, op, before, after, because, at, undoneAt FROM growth WHERE memberId = ? ORDER BY id DESC LIMIT ?",
+        readable.rawQuery("SELECT id, memberId, file, op, before, after, because, at, undoneAt FROM growth WHERE memberId = ? ORDER BY id DESC LIMIT ?",
             arrayOf(memberId, limit.toString())).use { c -> generateSequence { if (c.moveToNext()) growthOf(c) else null }.toList() }
 
     fun growthRow(id: Long): GrowthRow? =
-        readableDatabase.rawQuery("SELECT id, memberId, file, op, before, after, because, at, undoneAt FROM growth WHERE id = ?", arrayOf(id.toString()))
+        readable.rawQuery("SELECT id, memberId, file, op, before, after, because, at, undoneAt FROM growth WHERE id = ?", arrayOf(id.toString()))
             .use { c -> if (c.moveToNext()) growthOf(c) else null }
 
     fun markUndone(id: Long) {
-        writableDatabase.update("growth", ContentValues().apply { put("undoneAt", System.currentTimeMillis()) }, "id = ?", arrayOf(id.toString()))
+        writable.update("growth", ContentValues().apply { put("undoneAt", System.currentTimeMillis()) }, "id = ?", arrayOf(id.toString()))
     }
 
     /** The newest lesson or note about a person [memberId] saved itself (the "grew" dot). */
     fun lastGrewId(memberId: String): Long =
-        readableDatabase.rawQuery("SELECT MAX(id) FROM growth WHERE memberId = ? AND op = 'add' AND (file = 'SELF.md' OR file LIKE 'PEOPLE.md#%') AND undoneAt IS NULL",
+        readable.rawQuery("SELECT MAX(id) FROM growth WHERE memberId = ? AND op = 'add' AND (file = 'SELF.md' OR file LIKE 'PEOPLE.md#%') AND undoneAt IS NULL",
             arrayOf(memberId)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
 
     private fun growthOf(c: Cursor) = GrowthRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5),
         c.getString(6), c.getLong(7), if (c.isNull(8)) null else c.getLong(8))
 
     fun seen(key: String): Long =
-        readableDatabase.rawQuery("SELECT value FROM seen WHERE key = ?", arrayOf(key)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
+        readable.rawQuery("SELECT value FROM seen WHERE key = ?", arrayOf(key)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
 
     fun setSeen(key: String, value: Long) {
-        writableDatabase.insertWithOnConflict("seen", null, ContentValues().apply { put("key", key); put("value", value) }, SQLiteDatabase.CONFLICT_REPLACE)
+        writable.insertWithOnConflict("seen", null, ContentValues().apply { put("key", key); put("value", value) }, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     private fun Cursor.str(col: String): String = getString(getColumnIndexOrThrow(col)) ?: ""

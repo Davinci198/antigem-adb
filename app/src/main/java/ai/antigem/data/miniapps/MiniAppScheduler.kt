@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import ai.antigem.data.db.SafeSqlite
 import android.net.Uri
 import android.util.Log
 import androidx.work.BackoffPolicy
@@ -68,7 +69,11 @@ object MiniAppScheduler {
     }
 
     @Volatile private var db: Db? = null
-    private fun db(context: Context): SQLiteDatabase = (db ?: synchronized(this) { db ?: Db(context.applicationContext).also { db = it } }).writableDatabase
+    /** Android's own open, plus noise-free survival of a storage error (see [SafeSqlite]). */
+    private fun db(context: Context): SQLiteDatabase {
+        val helper = db ?: synchronized(this) { db ?: Db(context.applicationContext).also { db = it } }
+        return SafeSqlite.getWritable(helper)
+    }
 
     // ------------------------------------------------------------------ repeat rules
 
