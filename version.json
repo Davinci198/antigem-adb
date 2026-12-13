@@ -26,11 +26,11 @@
   ],
   "is_critical": false,
   "beta": {
-    "version_code": 165,
-    "version_name": "2.0.9-beta.4",
+    "version_code": 166,
+    "version_name": "2.0.9-beta.5",
     "changelog": [
-      "Fixed model thinking and reasoning effort controls across Codex, Claude Code, DeepSeek Harness, and OpenCode, including custom provider reasoning effort levels in OpenCode",
-      "Added a configurable Response timeout setting under Providers for OpenCode, Claude Code, Codex, and DeepSeek Harness (with quick presets, custom duration, and per-provider overrides)"
+      "No more crash when a phone has no file picker: the app now says what is missing instead of closing, and when the Files app is turned off it says that too, because it can be turned back on",
+      "Teams no longer crashes when the phone's storage will not let the app open its database: the unreadable file is kept as a copy next to it and the app starts, with a line in Teams saying where the old file is"
     ]
   }
 }
