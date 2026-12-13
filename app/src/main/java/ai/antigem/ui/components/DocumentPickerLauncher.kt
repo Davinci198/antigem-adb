@@ -12,7 +12,7 @@ import ai.antigem.i18n.L
  * intents: the phone picks whichever app answers them. On a phone where nothing answers, the launch itself throws
  * `ActivityNotFoundException` out of `Activity.startActivityForResult`, before any result callback exists, so no
  * picker code can catch it at the point where the uri would arrive. Issue #298 is exactly that: `OPEN_DOCUMENT`,
- * `*/*`, on an Android 10 phone with no document picker, the moment the user tapped a control that opens one.
+ * any type, on an Android 10 phone with no document picker, the moment the user tapped a control that opens one.
  *
  * So every picker launch goes through here: the intent the contract would send is built first, the phone is asked
  * whether anything answers it, and the launcher is started only then. When nothing does, the user gets one line that
@@ -49,7 +49,11 @@ object DocumentPicker {
         }
     }
 
-    /** The intent `ActivityResultContracts.OpenDocument` sends for [mimeTypes] (the check must see the same one). */
+    /**
+     * The intent `ActivityResultContracts.OpenDocument` sends for [mimeTypes], exactly: any type plus the types in
+     * `EXTRA_MIME_TYPES`, and **no** `CATEGORY_OPENABLE` (the contract does not add one — checking with it would ask a
+     * stricter question than the launch, and a picker that answers the launch would be reported as missing).
+     */
     fun openDocumentIntent(mimeTypes: Array<String>): Intent =
         Intent(Intent.ACTION_OPEN_DOCUMENT)
             .setType("*/*")
@@ -85,7 +89,7 @@ object DocumentPicker {
 
 /**
  * `rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument())` + a launch that cannot crash:
- * `picker.launchOpenDocument(context, "*/*")` instead of `picker.launch(arrayOf("*/*"))`.
+ * `picker.launchOpenDocument(context, "application/pdf")` instead of `picker.launch(arrayOf("application/pdf"))`.
  */
 fun ActivityResultLauncher<Array<String>>.launchOpenDocument(context: Context, vararg mimeTypes: String): Boolean {
     val types: Array<String> = mimeTypes.toList().toTypedArray()
