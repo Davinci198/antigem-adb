@@ -52,7 +52,6 @@ object DocumentPicker {
     /** The intent `ActivityResultContracts.OpenDocument` sends for [mimeTypes] (the check must see the same one). */
     fun openDocumentIntent(mimeTypes: Array<String>): Intent =
         Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
             .setType("*/*")
             .putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
 
