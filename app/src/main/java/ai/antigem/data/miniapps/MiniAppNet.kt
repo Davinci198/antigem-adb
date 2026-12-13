@@ -5,6 +5,7 @@ import android.util.Base64
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import ai.antigem.data.http.HttpReason
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
@@ -347,7 +348,7 @@ object MiniAppNet {
             // anything that came through here may be embedded by the app
             headers["Cross-Origin-Resource-Policy"] = "cross-origin"
             val code = response.code.let { if (it in 300..399 || it !in 100..599) 502 else it }
-            WebResourceResponse(mime, charset, code, response.message.ifBlank { "OK" }, headers, response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0)))
+            WebResourceResponse(mime, charset, code, HttpReason.safe(response.message, code), headers, response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0)))
         } catch (e: Exception) {
             log("Failed to load $raw: ${e.message}")
             error(502, "Network error")
