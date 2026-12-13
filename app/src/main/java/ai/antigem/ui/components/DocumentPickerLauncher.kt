@@ -41,7 +41,13 @@ object DocumentPicker {
      */
     @Volatile
     var canHandle: (Context, Intent) -> Boolean = { context, intent ->
-        runCatching { context.packageManager.queryIntentActivities(intent, 0).isNotEmpty() }.getOrDefault(false)
+        // MATCH_DEFAULT_ONLY is what makes this the same question startActivity asks: a filter without CATEGORY_DEFAULT
+        // matches the intent but cannot be started, and counting it would turn the message into the crash we avoid.
+        runCatching {
+            context.packageManager
+                .queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                .isNotEmpty()
+        }.getOrDefault(false)
     }
 
     /**
@@ -81,7 +87,11 @@ object DocumentPicker {
     private fun complain(context: Context, intent: Intent?): Boolean {
         val turnedOff = intent != null && runCatching {
             context.packageManager
-                .queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS)
+                .queryIntentActivities(
+                    intent,
+                    android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS or
+                        android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
+                )
                 .isNotEmpty()
         }.getOrDefault(false)
         val text = if (turnedOff) L.common.theFilesAppIsTurnedOff else L.common.noAppOnThisPhoneCan
