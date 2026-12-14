@@ -26,7 +26,8 @@ class ModelScanTest {
         assertEquals(ScanKind.OK, scanKindOf(ok("m")))
         assertEquals(ScanKind.THROTTLED, scanKindOf(http("m", 429)))
         assertEquals(ScanKind.CREDITS, scanKindOf(http("m", 402)))
-        assertEquals(ScanKind.FAIL, scanKindOf(http("m", 401)))
+        assertEquals(ScanKind.AUTH, scanKindOf(http("m", 401)))
+        assertEquals(ScanKind.AUTH, scanKindOf(http("m", 403)))
         assertEquals(ScanKind.FAIL, scanKindOf(http("m", 500)))
         assertEquals(ScanKind.TIMEOUT, scanKindOf(http("m", 0, "request timed out")))
         assertEquals(ScanKind.ERROR, scanKindOf(http("m", 0, "connect failed")))
@@ -36,6 +37,7 @@ class ModelScanTest {
         assertFalse(ScanKind.THROTTLED.isBroken)
         assertFalse(ScanKind.CREDITS.isBroken)
         assertFalse(ScanKind.TIMEOUT.isBroken)
+        assertFalse(ScanKind.AUTH.isBroken)
     }
 
     @Test

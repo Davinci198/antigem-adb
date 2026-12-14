@@ -22,6 +22,9 @@ enum class ScanKind {
     /** 429: throttled. Says nothing about the model; retry later. */
     THROTTLED,
 
+    /** 401/403: the provider rejected the key. A provider-level problem, not a dead model. */
+    AUTH,
+
     /** 4xx/5xx that is not one of the above, or an answer we could not read. */
     FAIL,
 
@@ -38,6 +41,7 @@ enum class ScanKind {
 /** Maps an HTTP outcome onto a [ScanKind]. Kept next to the type so the bridge's answer and the UI's wording cannot drift. */
 fun scanKindOf(ok: Boolean, status: Int, error: String?): ScanKind = when {
     ok -> ScanKind.OK
+    status == 401 || status == 403 -> ScanKind.AUTH
     status == 429 -> ScanKind.THROTTLED
     status == 402 -> ScanKind.CREDITS
     error != null && (

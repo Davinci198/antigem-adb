@@ -11680,7 +11680,8 @@
     "modelscan.notProbeable": "Not testable",
     "modelscan.agyDetail": "Antigravity reports model availability when a chat starts; it cannot be probed from here.",
     "modelscan.localDetail": "Runs on this device; there is nothing to probe.",
-    "modelscan.scanAll": "Test all"
+    "modelscan.scanAll": "Test all",
+    "modelscan.auth": "auth"
   },
   "notes": {
     "settings.language.aiOff": "Segmented button: the agent picks its reply language",

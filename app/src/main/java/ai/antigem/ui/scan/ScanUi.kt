@@ -96,6 +96,7 @@ fun scanBadgeText(result: ClaudeProviderTestResult): String = when (scanKindOf(r
     ScanKind.OK -> String.format(Locale.US, "%.1fs", result.latency_ms / 1000.0)
     ScanKind.TIMEOUT -> L.modelscan.timeout
     ScanKind.CREDITS -> L.modelscan.noCredits
+    ScanKind.AUTH -> L.modelscan.auth
     ScanKind.THROTTLED -> L.modelscan.throttled
     ScanKind.FAIL -> if (result.status > 0) "HTTP ${result.status}" else L.modelscan.failed
     ScanKind.ERROR -> L.modelscan.unreachable
@@ -107,7 +108,7 @@ fun ScanVerdictBadge(result: ClaudeProviderTestResult, modifier: Modifier = Modi
     val kind = scanKindOf(result)
     val color = when (kind) {
         ScanKind.OK -> Color(0xFF22C55E)
-        ScanKind.THROTTLED, ScanKind.CREDITS, ScanKind.TIMEOUT -> Color(0xFFF59E0B)
+        ScanKind.THROTTLED, ScanKind.CREDITS, ScanKind.TIMEOUT, ScanKind.AUTH -> Color(0xFFF59E0B)
         else -> Color(0xFFEF4444)
     }
     val text = scanBadgeText(result)
