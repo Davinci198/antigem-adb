@@ -39,6 +39,7 @@ import kotlin.math.roundToInt
 
 /** WebSocket framing for AntiGem's DevTools endpoint: whole messages in, single frames out. */
 internal object Ws {
+    const val MUX_LIMIT = 32L shl 20
     class Message(val opcode: Int, val data: ByteArray)
 
     private val random = SecureRandom()
@@ -76,7 +77,7 @@ internal object Ws {
     /** One whole message (fragments joined, masks removed); pings are answered through [pong]. Null when the peer closed. */
     fun read(input: InputStream, max: Long, pong: (ByteArray) -> Unit): Message? {
         var opcode = -1
-        val buf = ByteArrayOutputStream()
+        var fragments: okio.Buffer? = null
         while (true) {
             val b0 = input.read()
             if (b0 < 0) return null
@@ -91,18 +92,33 @@ internal object Ws {
                 length = 0
                 for (b in ext) length = (length shl 8) or (b.toLong() and 0xff)
             }
-            if (length < 0 || length + buf.size() > max) throw IOException("DevTools message too large ($length bytes)")
+            val op = b0 and 0x0f
+            val fin = b0 and 0x80 != 0
+            when (op) {
+                0 -> if (fragments == null) throw IOException("Unexpected DevTools continuation")
+                1, 2 -> {
+                    opcode = op
+                    fragments = null
+                }
+                8, 9, 10 -> if (!fin || length > 125) throw IOException("Invalid DevTools control frame")
+                else -> throw IOException("Invalid DevTools opcode")
+            }
+            // Check before allocation, without overflowing on an unsigned 64-bit length.
+            val used = if (op == 0) fragments?.size ?: 0L else 0L
+            if (length < 0 || length > max - used) throw IOException("DevTools message too large ($length bytes)")
             val mask = if (b1 and 0x80 != 0) readExactly(input, 4) else null
             val payload = readExactly(input, length.toInt())
             if (mask != null) for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
-            when (val op = b0 and 0x0f) {
-                0x8 -> return null
-                0x9 -> { pong(payload); continue }
-                0xA -> continue
-                0x0 -> buf.write(payload)
-                else -> { opcode = op; buf.reset(); buf.write(payload) }
+            when (op) {
+                8 -> return null
+                9 -> { pong(payload); continue }
+                10 -> continue
             }
-            if (b0 and 0x80 != 0 && opcode >= 0) return Message(opcode, buf.toByteArray())
+            // The common single-frame case needs no copy. Segments never double a large backing array.
+            if (fin && fragments == null) return Message(opcode, payload)
+            val buffer = fragments ?: okio.Buffer().also { fragments = it }
+            buffer.write(payload)
+            if (fin) return Message(opcode, buffer.readByteArray())
         }
     }
 
@@ -179,10 +195,12 @@ internal class UpstreamSocket private constructor(private val socket: LocalSocke
         thread(name = name, isDaemon = true) {
             try {
                 while (!closed) {
-                    val m = Ws.read(input, 256L shl 20) { runCatching { synchronized(writeLock) { Ws.writeMasked(output, 0xA, it) } } } ?: break
+                    val m = Ws.read(input, Ws.MUX_LIMIT) { runCatching { synchronized(writeLock) { Ws.writeMasked(output, 0xA, it) } } } ?: break
                     if (m.opcode == 1) onMessage(m.data)
                 }
             } catch (_: IOException) {
+            } catch (_: OutOfMemoryError) {
+                // Release this connection in finally.
             } catch (e: Exception) {
                 Log.w("UpstreamSocket", "$path ended: ${e.message}")
             } finally {
@@ -338,7 +356,6 @@ internal class CdpBrowserMux(
     companion object {
         private const val TAG = "CdpBrowserMux"
         const val DEFAULT_CONTEXT = "ANTIGEM-DEFAULT-CONTEXT"
-        private const val MAX_MESSAGE = 256L shl 20
         private const val SCREENSHOT_WAIT_MS = 5_000L
         private const val WATCH_MS = 500L
         private const val NO_CONTEXTS = "AntiGem's browser has one profile, so separate browser contexts (incognito) are not " +
@@ -385,7 +402,8 @@ internal class CdpBrowserMux(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val ops = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val ops = Channel<suspend () -> Unit>(128)
+    private val commands = CommandBudget(Ws.MUX_LIMIT.toInt())
     private val writeLock = Any()
     @Volatile private var closed = false
 
@@ -410,6 +428,9 @@ internal class CdpBrowserMux(
             for (op in ops) {
                 try {
                     op()
+                } catch (_: OutOfMemoryError) {
+                    shutdown()
+                    return@launch
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -419,10 +440,12 @@ internal class CdpBrowserMux(
         }
         try {
             while (!closed) {
-                val m = Ws.read(clientIn, MAX_MESSAGE) { payload -> runCatching { write(0xA, payload) } } ?: break
-                if (m.opcode == 1) onClient(String(m.data, Charsets.UTF_8))
+                val m = Ws.read(clientIn, Ws.MUX_LIMIT) { payload -> runCatching { write(0xA, payload) } } ?: break
+                if (m.opcode == 1) onClient(String(m.data, Charsets.UTF_8), m.data.size)
             }
         } catch (_: IOException) {
+        } catch (_: OutOfMemoryError) {
+            // Release this connection in finally.
         } catch (e: Exception) {
             Log.w(TAG, "client connection failed: ${e.message}")
         } finally {
@@ -449,8 +472,16 @@ internal class CdpBrowserMux(
         sessions.values.forEach { if (it is PageSession && it.target.tab.id == tabId) it.socket.close() }
     }
 
-    private fun post(op: suspend () -> Unit) {
-        if (!closed) ops.trySend(op)
+    private fun post(bytes: Int = 0, op: suspend () -> Unit) {
+        if (closed) return
+        if (!commands.reserve(bytes)) {
+            shutdown()
+            return
+        }
+        if (ops.trySend { try { op() } finally { commands.release(bytes) } }.isFailure) {
+            commands.release(bytes)
+            shutdown()
+        }
     }
 
     // ---------------- writing to the client ----------------
@@ -525,18 +556,18 @@ internal class CdpBrowserMux(
 
     // ---------------- messages from the client ----------------
 
-    private fun onClient(text: String) {
+    private fun onClient(text: String, bytes: Int) {
         val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
         val id: Any? = if (msg.has("id")) msg.opt("id") else null
         val method = msg.optString("method")
         val sid = msg.optString("sessionId").takeIf { it.isNotEmpty() }
         if (sid == null) {
-            post { browserCommand(msg, id, method) }
+            post(bytes) { browserCommand(msg, id, method) }
             return
         }
         when (val s = sessions[sid]) {
             is PageSession -> pageCommand(s, msg, id, method)
-            is TabSession -> post { tabCommand(s, msg, id, method) }
+            is TabSession -> post(bytes) { tabCommand(s, msg, id, method) }
             else -> {
                 val route = childRoutes[sid]
                 if (route != null && !route.socket.closed) {
@@ -911,5 +942,21 @@ internal class CdpBrowserMux(
         val targetId = if (s is TabSession) s.target.tabTargetId else s.target.pageId
         event("Target.detachedFromTarget", JSONObject().put("sessionId", s.id).put("targetId", targetId), s.parent)
         if (targets.containsKey(s.target.pageId)) changed(s.target)
+    }
+}
+
+/** Include the running operation until it releases its parsed JSON. */
+internal class CommandBudget(private val limit: Int) {
+    private var used = 0
+
+    @Synchronized fun reserve(bytes: Int): Boolean {
+        if (bytes < 0 || bytes > limit - used) return false
+        used += bytes
+        return true
+    }
+
+    @Synchronized fun release(bytes: Int) {
+        require(bytes in 0..used)
+        used -= bytes
     }
 }

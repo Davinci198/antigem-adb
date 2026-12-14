@@ -3,6 +3,11 @@ package ai.antigem.ui.teams
 import ai.antigem.data.teams.Member
 import ai.antigem.data.teams.TeamCore
 import ai.antigem.ui.chat.ChatViewModel
+import ai.antigem.ui.chat.isEmptyDraft
+import ai.antigem.domain.model.AgentKind
+import ai.antigem.ui.components.AppToastHelper
+import ai.antigem.ui.components.ChatToastType
+import ai.antigem.i18n.L
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,21 +93,25 @@ object TeamsNav {
 
     fun memberShown() { _member.value = null }
 
-    /**
-     * A new chat with [m] on the chat screen: an empty chat of the member's agent, linked to it. Its first message starts
-     * the member's new DM topic (the Team core runs it and opens the real chat). The caller shows the chat page.
-     */
+    fun showUnsupportedAgent() = AppToastHelper.showToast(L.teams.picker.chooseSupportedAgent, ChatToastType.INFO)
+
+    /** Link the draft without replacing the user's agent, model or typed message. */
     suspend fun startChatWith(vm: ChatViewModel, m: Member): Boolean {
         closeMainChat()
         val cur = vm.currentConversation.value
-        if (cur != null && cur.agent == m.agentKind && vm.messages.value.isEmpty() && TeamCore.sessionIdOfNative(cur.id) == null) {
+        val agent = cur?.agent ?: vm.newChatAgent.value
+        if (agent == AgentKind.LOCAL) {
+            showUnsupportedAgent()
+            return false
+        }
+        if (cur != null && cur.isEmptyDraft(vm.messages.value, vm.dmHandoff.value) && TeamCore.sessionIdOfNative(cur.id) == null) {
             TeamCore.linkEmptyChat(cur.id, m.id)
             return true
         }
         val before = cur?.id
-        vm.startNewChat(m.agentKind)
+        vm.startNewChat(agent)
         val conv = withTimeoutOrNull(4_000L) {
-            vm.currentConversation.first { it != null && it.id != before && it.agent == m.agentKind }
+            vm.currentConversation.first { it != null && it.id != before && it.agent == agent }
         } ?: return false
         TeamCore.linkEmptyChat(conv.id, m.id)
         return true

@@ -35,13 +35,18 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		res := m.Context(req)
 		reply(w, map[string]interface{}{"text": res.Text, "always": res.Always, "listed": res.Listed, "more": res.More, "root": m.root}, nil)
-	case route == "sync" && r.Method == http.MethodPost:
+	case route == "sync-stream" && r.Method == http.MethodPost:
+		res, err := m.streamSync(w, r)
+		reply(w, map[string]interface{}{"applied": res.Applied, "history_file": res.HistoryFile, "need_full": res.NeedFull, "anchor_id": res.AnchorID, "revision": res.Revision, "replace": res.Replace}, err)
+	case (route == "sync" || route == "sync-tail") && r.Method == http.MethodPost:
 		var req SyncRequest
 		if !decode(w, r, &req, 32<<20) {
 			return
 		}
+		// A separate route is essential: old bridges treat /sync as a complete replacement.
+		req.tail = route == "sync-tail"
 		res, err := m.Sync(req)
-		reply(w, map[string]interface{}{"applied": res.Applied, "history_file": res.HistoryFile}, err)
+		reply(w, map[string]interface{}{"applied": res.Applied, "history_file": res.HistoryFile, "need_full": res.NeedFull, "anchor_id": res.AnchorID, "revision": res.Revision, "replace": res.Replace}, err)
 	case route == "applied" && r.Method == http.MethodGet:
 		a := m.Applied(strings.TrimSpace(r.URL.Query().Get("key")))
 		reply(w, map[string]interface{}{"applied": a}, nil)

@@ -40,6 +40,9 @@ abstract class EngineSession(val agent: AgentKind, val nativeId: String) {
 
     abstract suspend fun send(text: String)
 
+    /** Called when a new DM is about to be opened on the screen's separate backend. */
+    open suspend fun sendForDisplay(text: String) = send(text)
+
     abstract suspend fun stop()
 
     /** Stops listening to the chat (the chat itself stays). */
@@ -98,6 +101,7 @@ class OpenCodeSession(val b: OpenCodeChatBackend, id: String) : EngineSession(Ag
     }
     override suspend fun messages() = b.messages.value
     override suspend fun send(text: String) = b.sendMessage(text)
+    override suspend fun sendForDisplay(text: String) = b.sendForDisplay(text)
     override suspend fun stop() = b.stopStreaming()
     override fun release() = b.stop()
 }

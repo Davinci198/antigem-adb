@@ -16,6 +16,10 @@ object TeamTools {
             "Who is who in your company: your colleagues (role, what they do, what they are doing now, your notes about them), " +
                 "your teams, and you. Optional `about` = a colleague's or team's name for details of just that one.",
             JSONObject().put("about", JSONObject().put("type", "string").put("description", "A colleague's or team's name (optional)"))))
+        put(tool("team_history",
+            "Read your earlier messages and work. Use action=search with query, browse for messages, life for your life log, " +
+                "or read with a result ref for surrounding messages. Results are grouped by chat, newest first within a chat.",
+            TeamHistoryTool.properties()))
         put(tool("team_message",
             "Write to a colleague, a team or a chat. to=a colleague's name: a private side chat (the user can read it); their " +
                 "answer comes back to you as your next turn where you asked, so end your turn after sending if you need it. " +
@@ -81,10 +85,11 @@ object TeamTools {
         })
     }
 
-    fun call(sessionId: String, name: String, args: JSONObject): JSONObject {
+    suspend fun call(sessionId: String, name: String, args: JSONObject): JSONObject {
         val me = TeamCore.memberOfSession(sessionId) ?: return refuse("Your member was deleted.")
         return when (name) {
             "team_info" -> text(info(me.id, args.optString("about").trim()))
+            "team_history" -> TeamHistoryTool.call(sessionId, me, args)
             "team_note" -> ai.antigem.data.teams.growth.MemberNotes.call(me, sessionId, args).let { (ok, msg) -> if (ok) text(msg) else refuse(msg) }
             "team_task" -> TeamTaskTool.call(me, sessionId, args)
             "team_later" -> ai.antigem.data.teams.timers.Routines.suggest(me, sessionId, args.optString("when"), args.optString("title"),

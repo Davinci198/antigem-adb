@@ -30,7 +30,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,25 +60,24 @@ import ai.antigem.data.teams.Member
 import ai.antigem.data.teams.TeamChat
 import ai.antigem.data.teams.TeamCore
 import ai.antigem.data.teams.health.MemberHealth
-import ai.antigem.domain.model.AgentKind
 import ai.antigem.i18n.L
 import ai.antigem.theme.AppColors
 import ai.antigem.ui.chat.ChatViewModel
-import ai.antigem.ui.components.accent
-import ai.antigem.ui.components.label
 import kotlinx.coroutines.launch
 
 /**
  * Compact collapsible member pill above the input bar on a member's DM chat.
  * Collapsed by default (~28dp pill) so it barely takes vertical space; tapping expands a sleek
- * card with role, agent/model, live state, and 1-tap actions (Profile, Model & Edit, Unlink).
+ * card with role, live state and shortcuts to the profile and unlink action.
  */
 @Composable
 fun TeamMemberStrip(vm: ChatViewModel, chatId: String?) {
     val version by TeamCore.version.collectAsState()
     val pending by TeamCore.pending.collectAsState()
     val m = remember(chatId, version, pending) { if (TeamCore.attached) TeamCore.memberOfChat(chatId) else null } ?: return
-    val h = remember(m, version) { MemberHealth.check(vm, m) }
+    val agent by vm.activeAgent.collectAsState()
+    val model by vm.selectedModelId.collectAsState()
+    val h = remember(m, version, agent, model) { MemberHealth.check(vm, TeamCore.screenMember(m, agent), dm = true) }
     val working = remember(m.id, version) { TeamCore.isWorking(m.id) }
     val isNew = chatId != null && chatId in pending
     var expanded by remember(chatId, m.id) { mutableStateOf(false) }
@@ -159,7 +157,7 @@ fun TeamMemberStrip(vm: ChatViewModel, chatId: String?) {
                     modifier = Modifier
                         .size(26.dp)
                         .clip(CircleShape)
-                        .clickable(role = Role.Button) { chatId?.let(TeamCore::unlinkEmptyChat) }
+                        .clickable(role = Role.Button) { TeamCore.unlinkEmptyChat(chatId) }
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -204,7 +202,7 @@ fun TeamMemberStrip(vm: ChatViewModel, chatId: String?) {
                                 m.paused -> L.common.paused
                                 working -> TeamCore.stateLine(m.id).replaceFirstChar { it.uppercase() }
                                 !h.ok -> L.teams.memberStrip.cantWorkReason(h.reason)
-                                else -> "${MemberHealth.agentName(m.agentKind)} · $modelShort"
+                                else -> "${MemberHealth.agentName(agent)} · $modelShort"
                             }
                             Text(
                                 text = statusText,
@@ -222,17 +220,11 @@ fun TeamMemberStrip(vm: ChatViewModel, chatId: String?) {
                             label = L.teams.memberStrip.profile,
                             onClick = { expanded = false; TeamsNav.open(m.id) }
                         )
-                        MemberActionChip(
-                            icon = Icons.Outlined.Tune,
-                            label = L.teams.memberStrip.editModel,
-                            accent = !h.ok && !m.paused,
-                            onClick = { expanded = false; TeamsNav.openEdit(m.id) }
-                        )
                         if (isNew) {
                             MemberActionChip(
                                 icon = Icons.Outlined.Close,
                                 label = L.teams.memberStrip.unlink,
-                                onClick = { expanded = false; chatId?.let(TeamCore::unlinkEmptyChat) }
+                                onClick = { expanded = false; TeamCore.unlinkEmptyChat(chatId) }
                             )
                         }
                     }
@@ -274,15 +266,11 @@ private fun MemberActionChip(
     }
 }
 
-/**
- * Polished Teams picker overlay opened from the Teams badge on the New Chat screen.
- * Prioritizes members matching [selectedAgent] first, followed by other members and Group/Team chats.
- */
+/** New-chat picker. The normal composer owns the agent and model. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TeamNewChatSheet(
-    vm: ChatViewModel,
-    selectedAgent: AgentKind,
+    onPickMember: (Member) -> Unit,
     linkedMemberId: String?,
     onDismiss: () -> Unit,
     onSelectGroupChat: (String) -> Unit,
@@ -294,9 +282,6 @@ fun TeamNewChatSheet(
     val chats = remember(version) {
         if (TeamCore.attached) TeamCore.chats().filter { it.kind != ChatKind.SIDE } else emptyList()
     }
-    val matchingMembers = remember(members, selectedAgent) { members.filter { it.agentKind == selectedAgent } }
-    val otherMembers = remember(members, selectedAgent) { members.filter { it.agentKind != selectedAgent } }
-    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -389,44 +374,12 @@ fun TeamNewChatSheet(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (matchingMembers.isNotEmpty()) {
-                    item(key = "hdr_match") {
-                        SheetSectionHeader(
-                            title = L.teams.picker.onAgent(selectedAgent.label()),
-                            dotColor = selectedAgent.accent()
-                        )
-                    }
-                    items(matchingMembers, key = { "m_" + it.id }) { m ->
-                        SheetMemberRow(
-                            vm = vm,
-                            m = m,
-                            version = version,
-                            selected = m.id == linkedMemberId,
-                            showAgentBadge = false
-                        ) {
+                if (members.isNotEmpty()) {
+                    item(key = "hdr_members") { SheetSectionHeader(title = L.teams.screen.people) }
+                    items(members, key = { "m_" + it.id }) { m ->
+                        SheetMemberRow(m, version, selected = m.id == linkedMemberId) {
                             onDismiss()
-                            scope.launch { TeamsNav.startChatWith(vm, m) }
-                        }
-                    }
-                }
-
-                if (otherMembers.isNotEmpty()) {
-                    item(key = "hdr_other") {
-                        SheetSectionHeader(
-                            title = if (matchingMembers.isEmpty()) L.teams.screen.people else L.teams.picker.otherMembers,
-                            topPadding = if (matchingMembers.isNotEmpty()) 10.dp else 2.dp
-                        )
-                    }
-                    items(otherMembers, key = { "o_" + it.id }) { m ->
-                        SheetMemberRow(
-                            vm = vm,
-                            m = m,
-                            version = version,
-                            selected = m.id == linkedMemberId,
-                            showAgentBadge = true
-                        ) {
-                            onDismiss()
-                            scope.launch { TeamsNav.startChatWith(vm, m) }
+                            onPickMember(m)
                         }
                     }
                 }
@@ -479,16 +432,12 @@ private fun SheetSectionHeader(
 
 @Composable
 private fun SheetMemberRow(
-    vm: ChatViewModel,
     m: Member,
     version: Long,
     selected: Boolean,
-    showAgentBadge: Boolean,
     onClick: () -> Unit
 ) {
-    val h = remember(m, version) { MemberHealth.check(vm, m) }
     val working = remember(m.id, version) { TeamCore.isWorking(m.id) }
-    val modelShort = h.model.substringAfterLast('/').ifBlank { L.teams.member.defaultModel }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = if (selected) TeamsAccent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerLow,
@@ -505,7 +454,7 @@ private fun SheetMemberRow(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            MemberFace(m, 38.dp, faceStateOf(m.id, m.paused, working, h.ok))
+            MemberFace(m, 38.dp, faceStateOf(m.id, m.paused, working, true))
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -517,35 +466,16 @@ private fun SheetMemberRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (showAgentBadge) {
-                        Spacer(Modifier.width(6.dp))
-                        val agentColor = m.agentKind.accent()
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = agentColor.copy(alpha = 0.14f)
-                        ) {
-                            Text(
-                                text = MemberHealth.agentName(m.agentKind),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = agentColor,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
                 }
-                val sub = when {
-                    !h.ok && !m.paused -> h.reason
-                    m.role.isNotBlank() -> "${m.role} · $modelShort"
-                    else -> modelShort
+                if (m.paused || m.role.isNotBlank()) {
+                    Text(
+                        text = if (m.paused) L.common.paused else m.role,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-                Text(
-                    text = sub,
-                    fontSize = 12.sp,
-                    color = if (!h.ok && !m.paused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
             if (selected) {
                 Box(
@@ -684,7 +614,6 @@ object TeamsOverlayState {
 @Composable
 fun TeamsMainOverlays(
     vm: ChatViewModel,
-    selectedAgent: AgentKind,
     currentChatId: String?
 ) {
     val showPicker by TeamsOverlayState.showNewChatPicker.collectAsState()
@@ -700,8 +629,7 @@ fun TeamsMainOverlays(
 
     if (showPicker) {
         TeamNewChatSheet(
-            vm = vm,
-            selectedAgent = selectedAgent,
+            onPickMember = { m -> scope.launch { TeamsNav.startChatWith(vm, m) } },
             linkedMemberId = linkedMemberId,
             onDismiss = { TeamsOverlayState.showNewChatPicker.value = false },
             onSelectGroupChat = { chatId -> TeamsNav.openChatInMain(chatId) },

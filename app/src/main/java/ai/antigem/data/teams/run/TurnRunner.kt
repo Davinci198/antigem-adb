@@ -33,12 +33,14 @@ object TurnRunner {
 
     suspend fun run(
         s: EngineSession, text: String, timing: Timing = Timing(),
-        onSent: () -> Unit = {}, onProgress: (EngineSession.Snapshot) -> Unit = {}
+        onSent: (() -> Unit)? = null, onProgress: (EngineSession.Snapshot) -> Unit = {}
     ): Outcome {
         val startedAt = System.currentTimeMillis()
         val before = runCatching { s.messages().size }.getOrDefault(s.snapshot().messageCount)
-        s.send(text)
-        onSent()
+        if (onSent == null) s.send(text) else {
+            s.sendForDisplay(text)
+            onSent()
+        }
         var seenRunning = false
         var lastSig = ""
         var progressAt = startedAt

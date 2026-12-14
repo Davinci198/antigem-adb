@@ -263,31 +263,68 @@ class AgyConversationService {
      * Null when the bridge can't answer (not running, an older bridge without it, another hub): the caller reads the
      * hub itself then.
      */
-    private fun bridgeStepCandidates(cascadeId: String, stepIndex: Int): List<exa.language_server_pb.Step>? = runCatching {
+    private fun bridgeStepCandidates(cascadeId: String, stepIndex: Int): List<Step>? =
+        runCatching { bridgeSteps("step", cascadeId, stepIndex) }.getOrNull()
+
+    private fun bridgeSteps(route: String, cascadeId: String, stepIndex: Int): List<Step>? {
         val base = AuthPreferences.currentBridgeHttpUrl.trimEnd('/').takeIf { it.isNotBlank() } ?: return null
-        val url = "$base/api/agy/step?cascade=${java.net.URLEncoder.encode(cascadeId, "UTF-8")}&index=$stepIndex"
+        val url = "$base/api/agy/$route?cascade=${java.net.URLEncoder.encode(cascadeId, "UTF-8")}&index=$stepIndex"
         val request = okhttp3.Request.Builder().url(url).get().build()
         ai.antigem.data.remote.AgyBridgeService.instance.client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val bytes = resp.body?.bytes() ?: return null
-            exa.language_server_pb.GetCascadeTrajectoryStepsResponse.ADAPTER.decode(bytes).steps
+            if (resp.code == 404 || resp.code == 503) return null
+            check(resp.isSuccessful) { "AGY $route failed (HTTP ${resp.code})" }
+            val body = resp.body ?: return null
+            if (body.contentType()?.subtype != "x-protobuf") return null
+            return exa.language_server_pb.GetCascadeTrajectoryStepsResponse.ADAPTER.decode(body.source()).steps
         }
-    }.getOrNull()
+    }
 
     /**
      * The full checkpoint (compaction) at [stepIndex]. The live stream sends a checkpoint step without its summary and
      * counts, so its row reads them here. Null when it can't be read.
      */
     suspend fun getCheckpoint(cascadeId: String, stepIndex: Int): exa.language_server_pb.CortexStepCheckpoint? =
+        getFullStepCandidates(cascadeId, stepIndex).firstNotNullOfOrNull { it.checkpoint }
+
+    /** Memory needs only prompts and planner text. Never request full tool/media payloads. */
+    suspend fun memorySteps(id: String, offset: Int, tail: Boolean, knownCount: Int, consume: (Int, Step) -> Unit) =
         withContext(Dispatchers.IO) {
-            val req = GetCascadeTrajectoryStepsRequest(
-                cascade_id = cascadeId,
-                step_offset = stepIndex,
-                trajectory_verbosity = ClientTrajectoryVerbosity.CLIENTTRAJECTORYVERBOSITY_CLIENT_TRAJECTORY_VERBOSITY_UNSPECIFIED
-            )
-            val steps = AgyLanguageService.GetCascadeTrajectorySteps().executeSafely(req).getOrNull()?.steps ?: return@withContext null
-            // the list starts at the step (a hub that ignored the offset would send every step)
-            steps.firstOrNull()?.checkpoint ?: steps.getOrNull(stepIndex)?.checkpoint
+            val base = AuthPreferences.currentBridgeHttpUrl.trimEnd('/')
+            if (base.isNotBlank()) {
+                val query = java.net.URLEncoder.encode(id, "UTF-8")
+                val url = "$base/api/agy/memory-steps?cascade=$query&index=$offset&stream=1&tail=" + if (tail) 1 else 0
+                val request = okhttp3.Request.Builder().url(url).build()
+                ai.antigem.data.remote.AgyBridgeService.instance.client.newCall(request).execute().use { resp ->
+                    val body = resp.body
+                    if (resp.isSuccessful && body != null) {
+                        when (body.contentType()?.subtype) {
+                            "x-antigem-steps" -> {
+                                val source = body.source()
+                                var index = offset + source.readInt()
+                                while (true) {
+                                    val bytes = source.readInt()
+                                    if (bytes == -1) return@withContext
+                                    check(bytes in 0..8_388_608) { "Invalid memory step" }
+                                    consume(index++, Step.ADAPTER.decode(source.readByteArray(bytes.toLong())))
+                                }
+                            }
+                            "x-protobuf" -> {
+                                val steps = exa.language_server_pb.GetCascadeTrajectoryStepsResponse.ADAPTER.decode(body.source()).steps
+                                val start = if (tail) (steps.size - 60).coerceAtLeast(0) else 0
+                                for (i in start until steps.size) consume(offset + i, steps[i])
+                                return@withContext
+                            }
+                        }
+                    }
+                    check(resp.code == 404 || resp.code == 503) { "Memory stream failed (HTTP ${resp.code})" }
+                }
+            }
+            // A legacy direct hub needs a known count to request only recent steps.
+            check(!tail || knownCount > 0) { "Update the bridge for bounded background memory" }
+            AgyLanguageService.GetCascadeTrajectorySteps().executeSafely(GetCascadeTrajectoryStepsRequest(
+                cascade_id = id, step_offset = offset,
+                trajectory_verbosity = ClientTrajectoryVerbosity.CLIENTTRAJECTORYVERBOSITY_CLIENT_TRAJECTORY_VERBOSITY_PROD_UI
+            )).getOrThrow().steps.forEachIndexed { i, step -> consume(offset + i, step) }
         }
 
     /**

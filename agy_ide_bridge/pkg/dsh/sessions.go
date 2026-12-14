@@ -89,7 +89,15 @@ func readLog(path string, fn func(line []byte) bool) error {
 	defer dec.Close()
 	rd := bufio.NewReaderSize(dec, 256<<10)
 	for {
-		line, err := rd.ReadBytes('\n')
+		line, err := rd.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			long := append([]byte(nil), line...)
+			for err == bufio.ErrBufferFull {
+				line, err = rd.ReadSlice('\n')
+				long = append(long, line...)
+			}
+			line = long
+		}
 		if err == nil {
 			if line = bytes.TrimSpace(line); len(line) > 0 && !fn(line) {
 				return nil
@@ -426,6 +434,10 @@ type logEvent struct {
 //   - afterSeq ≥ 0: the events after afterSeq (catching up after a reconnect);
 //   - otherwise every event.
 func (m *Manager) ReadTranscript(ctx context.Context, id string, tail, maxBytes int, beforeSeq, afterSeq int64) (*Transcript, error) {
+	return m.readTranscript(ctx, id, tail, maxBytes, beforeSeq, afterSeq, false)
+}
+
+func (m *Manager) readTranscript(ctx context.Context, id string, tail, maxBytes int, beforeSeq, afterSeq int64, memory bool) (*Transcript, error) {
 	dir := m.sessionDir(id)
 	if dir == "" {
 		return nil, errors.New("this chat does not exist in dsh")
@@ -435,7 +447,12 @@ func (m *Manager) ReadTranscript(ctx context.Context, id string, tail, maxBytes 
 		return nil, errors.New("this chat has no log")
 	}
 	t := &Transcript{Session: id, Events: []json.RawMessage{}, FirstSeq: -1, LastSeq: -1}
-	var events []logEvent
+	// Keep only the rolling page. Reuse evicted event buffers instead of
+	// allocating another copy of the entire decompressed log.
+	var events, spare []logEvent
+	var size, starts int
+	paged := tail > 0 && afterSeq < 0
+	var tooBig bool
 	first := true
 	err := readLog(log, func(line []byte) bool {
 		if ctx.Err() != nil {
@@ -468,11 +485,65 @@ func (m *Manager) ReadTranscript(ctx context.Context, id string, tail, maxBytes 
 		if head.Type == "user/message" && hiddenUserKinds[head.Data.Source.Kind] {
 			return true
 		}
-		raw := append([]byte(nil), line...)
-		if head.Type == "assistant/message" || head.Type == "assistant/attempt" {
-			raw = stripEventStream(raw)
+		if memory {
+			switch head.Type {
+			case "turn/start", "turn/end", "user/message", "assistant/message", "compaction/summary":
+			default:
+				return true
+			}
 		}
-		events = append(events, logEvent{seq: seq, turnStart: head.Type == "turn/start", raw: raw})
+		start := head.Type == "turn/start"
+		if tooBig {
+			if !start {
+				return true
+			}
+			// The oversized turn is older than this page. A request
+			// ending at that turn must still fail, never silently skip it.
+			t.HasMore = true
+			starts, size, events, tooBig = 0, 0, nil, false
+		}
+		if start {
+			starts++
+		}
+		if head.Type == "assistant/message" || head.Type == "assistant/attempt" {
+			line = stripEventStream(line)
+		}
+		size += len(line)
+		for paged && starts > 1 && (starts > tail || (maxBytes > 0 && size > maxBytes)) {
+			// Drop the oldest complete turn, including any preamble.
+			seen := false
+			for len(events) > 0 {
+				e := events[0]
+				if e.turnStart {
+					if seen {
+						break
+					}
+					seen = true
+				}
+				size -= len(e.raw)
+				if cap(e.raw) <= 256<<10 && len(spare) < 128 {
+					spare = append(spare, e)
+				}
+				events[0] = logEvent{}
+				events = events[1:]
+			}
+			starts--
+			t.HasMore = true
+			tooBig = false
+		}
+		// Never send a partial exchange as complete. A single oversized
+		// memory turn may exceed the soft page size but has a hard ceiling.
+		if memory && size > 8<<20 {
+			tooBig = true
+			return true
+		}
+		var raw []byte
+		if n := len(spare); n > 0 {
+			raw = spare[n-1].raw[:0]
+			spare[n-1] = logEvent{}
+			spare = spare[:n-1]
+		}
+		events = append(events, logEvent{seq: seq, turnStart: start, raw: append(raw, line...)})
 		return true
 	})
 	if err != nil {
@@ -481,50 +552,23 @@ func (m *Manager) ReadTranscript(ctx context.Context, id string, tail, maxBytes 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	start := 0
-	if tail > 0 && afterSeq < 0 {
-		var starts []int
-		for i, e := range events {
-			if e.turnStart {
-				starts = append(starts, i)
-			}
-		}
-		if len(starts) > tail {
-			start = starts[len(starts)-tail]
-		}
-		if maxBytes > 0 && len(starts) > 0 {
-			// newest turn first: stop before the turn that would pass the budget (a page keeps at least one turn)
-			size := 0
-			for k := len(starts) - 1; k >= 0 && starts[k] >= start; k-- {
-				end := len(events)
-				if k+1 < len(starts) {
-					end = starts[k+1]
-				}
-				turn := 0
-				for _, e := range events[starts[k]:end] {
-					turn += len(e.raw)
-				}
-				if size > 0 && size+turn > maxBytes {
-					start = starts[k+1]
-					break
-				}
-				size += turn
-			}
-		}
-		// events before the first turn (permissions, working directory) belong to the oldest page
-		t.HasMore = start > 0
+	if tooBig {
+		return nil, errors.New("DSH memory turn exceeds 8 MiB")
 	}
-	for _, e := range events[start:] {
+	for _, e := range events {
 		t.Events = append(t.Events, e.raw)
 	}
-	if len(events) > start {
-		t.FirstSeq, t.LastSeq = events[start].seq, events[len(events)-1].seq
+	if len(events) > 0 {
+		t.FirstSeq, t.LastSeq = events[0].seq, events[len(events)-1].seq
 	}
 	return t, nil
 }
 
 // stripEventStream drops data.stream (the raw timed model stream, often larger than the message) from a log event.
 func stripEventStream(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte(`"stream"`)) {
+		return raw
+	}
 	var ev map[string]json.RawMessage
 	if json.Unmarshal(raw, &ev) != nil {
 		return raw

@@ -18,8 +18,8 @@ import kotlinx.coroutines.flow.update
  * - A chat's first message (and, after Claude compacted a chat, its next one) carries the memory text the bridge
  *   builds: the "always" memories in full, the [listLimit] most relevant others by file name, how many more there
  *   are, where the past chats are, and how to save a memory (an ```antigem-memory block in the reply).
- * - After every turn [MemorySync] sends the chat to the bridge, which applies new memory blocks and rewrites the chat's
- *   history file.
+ * - [MemorySync] checks completed replies for memory blocks. With [saveHistory] enabled the bridge also
+ *   verifies the saved exchange and appends new turns, requesting a snapshot when it cannot verify the overlap.
  */
 object AgentMemory {
     const val DEFAULT_LIST_LIMIT = 10

@@ -91,7 +91,12 @@ object ChatTurns {
         c.live[sessionId] = session
         val r0 = row
         val lines = c.db.lines(chat.id, r0.lastLineSeq, WINDOW + 1)
-        val earlier = if (lines.size > WINDOW) "…(earlier lines left out)\n" else ""
+        val earlier = when {
+            lines.size <= WINDOW -> ""
+            !c.engine.sharedTools(m.agentKind) || c.globalAllowed(m.agentKind) ->
+                "…(earlier lines left out. Use team_history with chat=${chat.id} to look them up.)\n"
+            else -> "…(earlier lines left out)\n"
+        }
         val shown = lines.takeLast(WINDOW)
         val notes = buildString {
             if ((c.engine.personaInMessage(m.agentKind) && r0.setupHash != setup.key) || r0.setupHash.isBlank()) {

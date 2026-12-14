@@ -237,3 +237,46 @@ func (m *Manager) SubagentHistory(id, agentID string, from int64) ([]json.RawMes
 	}
 	return out, from + int64(end), nil
 }
+
+// Paged clients read a subagent in file order. The parent-chain filter for
+// normal sessions would discard sidechain entries here.
+func (m *Manager) subagentPage(id, agentID string, budget, before int64) (*historyPlan, error) {
+	if !agentIDRe.MatchString(agentID) {
+		return nil, os.ErrNotExist
+	}
+	parent := m.FindTranscript(id)
+	if parent == "" {
+		return nil, os.ErrNotExist
+	}
+	path := filepath.Join(subagentDirOf(parent), subagentPrefix+agentID+".jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	plan := &historyPlan{path: path}
+	err = scanLines(f, func(off int64, b []byte) {
+		if before >= 0 && off >= before {
+			return
+		}
+		var h historyHead
+		if json.Unmarshal(b, &h) != nil || h.UUID == "" {
+			return
+		}
+		switch h.Type {
+		case "user":
+			if !h.IsMeta && !bytes.Contains(b, []byte(`"tool_result"`)) {
+				plan.prompts = append(plan.prompts, len(plan.lines))
+			}
+		case "assistant", "system":
+		default:
+			return
+		}
+		plan.lines = append(plan.lines, historySpan{off: off, n: int64(len(b))})
+	})
+	if err != nil {
+		return nil, err
+	}
+	plan.tail(budget, before)
+	return plan, nil
+}

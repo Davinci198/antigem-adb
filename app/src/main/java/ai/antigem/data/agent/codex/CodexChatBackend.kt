@@ -2,6 +2,7 @@ package ai.antigem.data.agent.codex
 
 import android.app.Application
 import android.util.Log
+import ai.antigem.data.agent.queue.QueueDelivery
 import ai.antigem.data.agent.AgentChatBackend
 import ai.antigem.data.agent.ChatSessionStore
 import ai.antigem.data.agent.claude.isBridgeUnreachable
@@ -825,6 +826,8 @@ class CodexChatBackend(
             ?: _availableModels.value.firstOrNull { it.isDefault }?.id ?: _selectedModelId.value
         _effort.value = customDefaultEffort(_selectedModelId.value) ?: prefs.effort.value
         syncEfforts()
+        // The worker resets the transcript later. Never publish the new id with the old messages.
+        _messages.value = emptyList()
         store.currentConversation.value = Conversation(
             id = id, title = "New Chat", modelId = _selectedModelId.value, sessionId = id,
             workspaceUri = defaultWorkspaceUri(), agent = AgentKind.CODEX
@@ -963,19 +966,22 @@ class CodexChatBackend(
         emitNow()
     }
 
-    override fun sendMessage(content: String) {
-        val atts = store.attachments.value
+    override fun sendMessage(content: String, delivery: QueueDelivery?) {
+        val atts = delivery?.message?.attachments ?: store.attachments.value
         if (content.isBlank() && atts.isEmpty()) return
         val conv = store.currentConversation.value ?: return
         if (conv.agent != AgentKind.CODEX) return
         // commands are read without the app's hidden notes (its global context goes in front of messages)
-        if (atts.isEmpty() && runCommand(conv, ai.antigem.data.remote.PromptExpansion.collapse(content).trim())) return
+        if (atts.isEmpty() && runCommand(conv, ai.antigem.data.remote.PromptExpansion.collapse(content).trim())) {
+            delivery?.accepted()
+            return
+        }
         val st = _state.value
         if (st.isBlocking && !(st == CodexState.SIGNED_OUT && codexProviderOf(_selectedModelId.value).isNotEmpty())) {
             _toasts.tryEmit("Codex is not available: ${st.label}. Check Settings → Codex.")
             return
         }
-        store.attachments.value = emptyList()
+        if (delivery == null) store.attachments.value = emptyList()
         val text = content.trim()
         val title = if (conv.title == "New Chat" || conv.title.isBlank()) {
             val first = ai.antigem.data.remote.PromptExpansion.collapse(text.ifBlank { L.agent.codexChatBackend.attachment }).lines().firstOrNull { it.isNotBlank() } ?: L.agent.codexChatBackend.chat
@@ -985,10 +991,15 @@ class CodexChatBackend(
         store.currentConversation.value = updated
         _conversationError.value = null
         val clientId = "agm_" + UUID.randomUUID()
+        _isStreaming.value = true
         backendScope.launch(worker) {
             if (attachedId != conv.id) switchTo(conv.id)
             val isNew = conv.id !in createdSnapshot()
             val busy = !isNew && transcript.isTurnActive
+            if (busy && delivery != null) {
+                delivery.rejected()
+                return@launch
+            }
             val notes = mutableListOf<String>()
             val inputs = mutableListOf<JsonObject>()
             for (a in atts) attachmentInput(a, workspacePath(updated).orEmpty(), inputs, notes)
@@ -1029,6 +1040,7 @@ class CodexChatBackend(
                 _notice.value = null
                 val newId = sw.getOrNull()?.threadId
                 if (newId == null) {
+                    delivery?.rejected()
                     fail(clientId, L.codex.providers.couldNotMoveTheChatToValue(modelLabel(sel)), sw.exceptionOrNull())
                     return@launch
                 }
@@ -1052,6 +1064,7 @@ class CodexChatBackend(
                 })
                 val tid = r.getOrNull().obj().o("thread").str("id")
                 if (tid == null) {
+                    delivery?.rejected()
                     fail(clientId, L.agent.codexChatBackend.couldNotStartTheCodexChat, r.exceptionOrNull())
                     return@launch
                 }
@@ -1083,6 +1096,7 @@ class CodexChatBackend(
                 put("sandboxPolicy", CodexPreferences.sandboxPolicy(mode))
                 collaborationMode()?.let { put("collaborationMode", it) }
             })
+            if (r.isSuccess) delivery?.accepted() else delivery?.rejected()
             if (r.isFailure) fail(clientId, L.agent.codexChatBackend.codexDidNotTakeTheMessage, r.exceptionOrNull())
             // the chat knows the message by its turn id once Codex has it
             else if (checkpoint != null) r.getOrNull().obj().o("turn").str("id")?.let { turnId ->
@@ -1105,6 +1119,7 @@ class CodexChatBackend(
 
     /** A new chat got its thread id: the app's temporary id is replaced everywhere (on [worker]). */
     private fun remap(tempId: String, threadId: String) {
+        store.onThreadMoved(kind, tempId, threadId)
         synchronized(created) { created.add(threadId) }
         val local = localConversations.remove(tempId)
         if (attachedId == tempId) {
@@ -1128,6 +1143,7 @@ class CodexChatBackend(
 
     /** The chat on screen continues as thread [newId] (moved to another provider); its old id is replaced (on [worker]). */
     private fun rekey(oldId: String, newId: String) {
+        store.onThreadMoved(kind, oldId, newId)
         synchronized(created) { created.add(newId) }
         if (attachedId == oldId) {
             attachedId = newId
@@ -1174,6 +1190,7 @@ class CodexChatBackend(
     }
 
     private fun fail(clientId: String, title: String, e: Throwable?) {
+        attachedId?.let { store.onTurnEnded(kind, it, true, false) }
         Log.w(TAG, "$title: ${e?.message}")
         transcript.removeLocalPrompt(clientId)
         transcript.addError(title, e?.message ?: L.agent.codexChatBackend.unknownError)
@@ -1253,6 +1270,33 @@ class CodexChatBackend(
             client.rpc(if (archived) "thread/archive" else "thread/unarchive", buildJsonObject { put("threadId", id) })
                 .onSuccess { refreshThreads() }
                 .onFailure { _toasts.tryEmit("Could not ${if (archived) "archive" else "unarchive"} the chat: ${it.message}") }
+        }
+    }
+
+    /** Newest page first. Discard each transcript once memory has extracted its text. */
+    internal suspend fun memoryPages(id: String, tailOnly: Boolean, consume: (List<ChatMessage>) -> Boolean) {
+        var cursor: String? = null
+        val seen = mutableSetOf<String>()
+        var limit = if (tailOnly) 6 else 64
+        while (true) {
+            val page = client.rpcSized("thread/turns/list", buildJsonObject {
+                put("threadId", id)
+                put("limit", limit)
+                put("itemsView", "summary")
+                put("sortDirection", "desc")
+                cursor?.let { put("cursor", it) }
+            }, preview = true, memory = true)
+            if (page.exceptionOrNull() is ai.antigem.data.memory.MemoryPageTooLarge && limit > 1) {
+                limit /= 2
+                continue
+            }
+            val content = page.getOrThrow().first.obj()
+            val turns = checkNotNull(content.a("data")).map { checkNotNull(it.obj()) }
+            val t = CodexTranscript(id)
+            t.loadHistory(turns.asReversed(), active = false)
+            if (consume(t.toChatMessages(id, emptySet(), null)) || tailOnly) return
+            cursor = content.str("nextCursor")?.takeIf { it.isNotBlank() } ?: return
+            check(seen.add(cursor))
         }
     }
 
@@ -1845,6 +1889,10 @@ class CodexChatBackend(
             }
             "thread/queue/changed" -> if (tid != null && tid == attachedId) refreshQueue(tid)
             "model/rerouted" -> if (tid == attachedId) _toasts.tryEmit("Codex switched from ${p.str("fromModel")} to ${p.str("toModel")}")
+        }
+        if (tid != null && method == "turn/completed") {
+            val turn = p.o("turn")
+            store.onTurnEnded(kind, tid, turn.str("status") == "failed" || turn.o("error") != null, turn.str("status") == "interrupted")
         }
         if (tid != null && tid != attachedId) {
             // a reply running in a chat that is not on screen: keep its live copy current

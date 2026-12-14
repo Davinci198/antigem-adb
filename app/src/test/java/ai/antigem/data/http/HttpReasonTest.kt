@@ -1,6 +1,9 @@
 package ai.antigem.data.http
 
+import ai.antigem.i18n.I18n
+import ai.antigem.i18n.L
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HttpReasonTest {
@@ -47,5 +50,29 @@ class HttpReasonTest {
         // a reason phrase cannot carry a line break either: it would break the status line
         assertEquals("Bad Gateway", HttpReason.safe("Bad\nGateway", 502))
         assertEquals("OK", HttpReason.safe("O\u0000K", 200))
+    }
+
+    @Test
+    fun allHttpStatusCodesProducePrintableAscii() {
+        for (code in 100..599) {
+            val phrase = HttpReason.of(code)
+            assertTrue("blank phrase for $code", phrase.isNotBlank())
+            assertTrue("non-ASCII phrase for $code: $phrase", phrase.all { it in ' '..'~' })
+            assertEquals(phrase, HttpReason.safe(phrase, code))
+        }
+    }
+
+    @Test
+    fun translatedI18nTableDoesNotAffectStandardPhrases() {
+        val previous = I18n.table
+        try {
+            I18n.table = Array(L.COUNT) { "非ASCII" }
+            for (code in 100..599) {
+                val phrase = HttpReason.of(code)
+                assertTrue("translated phrase leaked for $code: $phrase", phrase.isNotBlank() && phrase.all { it in ' '..'~' })
+            }
+        } finally {
+            I18n.table = previous
+        }
     }
 }

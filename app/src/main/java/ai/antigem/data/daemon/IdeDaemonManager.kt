@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -313,7 +314,7 @@ object IdeDaemonManager {
     private fun log(message: String) {
         val timestamped = "[${timeFormat.format(Date())}] $message"
         Log.d(TAG, message)
-        _logs.value = _logs.value + timestamped
+        _logs.update { it.takeLast(499) + timestamped }
     }
 
     fun clearLogs() {

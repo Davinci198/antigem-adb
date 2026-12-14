@@ -332,6 +332,10 @@ func (m *Manager) Undo(key string) (AppliedInfo, error) {
 		}
 	}
 	rec.Undone = true
+	// The next sync must render the changed note even if the chat text is unchanged.
+	if e := st.Chats[rec.ChatID]; e != nil {
+		e.Digest, e.Anchor = "", ""
+	}
 	m.writeIndexLocked()
 	return info(key, rec), m.saveStateLocked()
 }

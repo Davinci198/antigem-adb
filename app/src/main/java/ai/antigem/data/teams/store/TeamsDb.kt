@@ -56,6 +56,10 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
             db.execSQL("ALTER TABLE routines ADD COLUMN title TEXT")
             db.execSQL("ALTER TABLE routines ADD COLUMN createdAt INTEGER NOT NULL DEFAULT 0")
         }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE sessions ADD COLUMN dmModel TEXT")
+            db.execSQL("ALTER TABLE sessions ADD COLUMN dmEffort TEXT")
+        }
     }
 
     // ------------------------------------------------------------------ sessions
@@ -64,6 +68,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
         writableDatabase.insertWithOnConflict("sessions", null, ContentValues().apply {
             put("id", s.id); put("memberId", s.memberId); put("agent", s.agent.name); put("nativeChatId", s.nativeChatId)
             put("place", s.place); put("chatId", s.chatId); put("taskId", s.taskId); put("title", s.title)
+            put("dmModel", s.dmChoice?.model); put("dmEffort", s.dmChoice?.effort)
             put("listed", if (s.listed) 1 else 0); put("setupHash", s.setupHash); put("contextTokens", s.contextTokens)
             put("lastLifeSeq", s.lastLifeSeq); put("freshFrom", s.freshFrom); put("freshCount", s.freshCount); put("lastLineSeq", s.lastLineSeq)
             put("archived", if (s.archived) 1 else 0); put("createdAt", s.createdAt); put("lastTurnAt", s.lastTurnAt)
@@ -115,6 +120,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
         nativeChatId = c.str("nativeChatId"), place = c.str("place"), chatId = c.strOrNull("chatId"), taskId = c.strOrNull("taskId"),
         title = c.str("title"), listed = c.int("listed") == 1, setupHash = c.str("setupHash"), contextTokens = c.long("contextTokens"),
         lastLifeSeq = c.long("lastLifeSeq"), freshFrom = c.strOrNull("freshFrom"), freshCount = c.int("freshCount"), lastLineSeq = c.long("lastLineSeq"),
+        dmChoice = c.strOrNull("dmModel")?.let { ai.antigem.data.teams.ModelChoice(it, c.strOrNull("dmEffort").orEmpty()) },
         archived = c.int("archived") == 1, createdAt = c.long("createdAt"), lastTurnAt = c.long("lastTurnAt")
     )
 
@@ -156,9 +162,9 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     })
 
     /** Lines of [chatId] after [afterSeq], oldest first (at most [limit] of the newest). */
-    fun lines(chatId: String, afterSeq: Long = 0, limit: Int = 500): List<ai.antigem.data.teams.ChatLine> =
-        readableDatabase.rawQuery("SELECT * FROM lines WHERE chatId = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
-            arrayOf(chatId, afterSeq.toString(), limit.toString())).use { c -> generateSequence { if (c.moveToNext()) lineOf(c) else null }.toList() }.reversed()
+    fun lines(chatId: String, afterSeq: Long = 0, limit: Int = 500, beforeSeq: Long = Long.MAX_VALUE): List<ai.antigem.data.teams.ChatLine> =
+        readableDatabase.rawQuery("SELECT * FROM lines WHERE chatId = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+            arrayOf(chatId, afterSeq.toString(), beforeSeq.toString(), limit.toString())).use { c -> generateSequence { if (c.moveToNext()) lineOf(c) else null }.toList() }.reversed()
 
     fun lastLineSeq(chatId: String): Long =
         readableDatabase.rawQuery("SELECT MAX(seq) FROM lines WHERE chatId = ?", arrayOf(chatId)).use { c -> if (c.moveToNext()) c.getLong(0) else 0L }
@@ -327,11 +333,11 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     data class LifeLine(val seq: Long, val at: Long, val place: String, val text: String, val sessionId: String?)
 
     /** The member's life lines after [afterSeq] (oldest first), at most [limit] of the newest, leaving out [exceptSession]'s. */
-    fun lifeSince(memberId: String, afterSeq: Long, limit: Int = 50, exceptSession: String? = null): List<LifeLine> =
+    fun lifeSince(memberId: String, afterSeq: Long, limit: Int = 50, exceptSession: String? = null, beforeSeq: Long = Long.MAX_VALUE): List<LifeLine> =
         readableDatabase.rawQuery(
-            "SELECT seq, at, place, text, sessionId FROM life WHERE memberId = ? AND seq > ? AND (sessionId IS NULL OR sessionId != ?) " +
+            "SELECT seq, at, place, text, sessionId FROM life WHERE memberId = ? AND seq > ? AND seq < ? AND (sessionId IS NULL OR sessionId != ?) " +
                 "ORDER BY seq DESC LIMIT ?",
-            arrayOf(memberId, afterSeq.toString(), exceptSession ?: "", limit.toString())
+            arrayOf(memberId, afterSeq.toString(), beforeSeq.toString(), exceptSession ?: "", limit.toString())
         ).use { c ->
             generateSequence { if (c.moveToNext()) LifeLine(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getString(4)) else null }.toList()
         }.reversed()
@@ -455,7 +461,7 @@ class TeamsDb(context: Context, file: File) : SQLiteOpenHelper(context, file.abs
     private fun Cursor.long(col: String): Long = getLong(getColumnIndexOrThrow(col))
 
     companion object {
-        const val VERSION = 6
+        const val VERSION = 7
 
         val SCHEMA_V1 = listOf(
             """CREATE TABLE chats (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT, memberIds TEXT NOT NULL, hostId TEXT,

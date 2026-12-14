@@ -28,12 +28,12 @@ object MemberHealth {
         val effort: String = ""
     )
 
-    fun check(vm: ChatViewModel, m: Member, work: Boolean = false): Status {
+    fun check(vm: ChatViewModel, m: Member, work: Boolean = false, dm: Boolean = false): Status {
         val agent = m.agentKind
         val name = agentName(agent)
         if (agent == AgentKind.LOCAL) return Status(false, "On-device chats can't be team members", Fix.NONE)
         if (agent !in vm.enabledAgents.value) return Status(false, "$name is turned off", Fix.TURN_ON_AGENT)
-        ai.antigem.data.teams.TeamCore.blockedReason(m.id)?.let { why -> return Status(false, why, Fix.PICK_MODEL) }
+        if (!dm) ai.antigem.data.teams.TeamCore.blockedReason(m.id)?.let { why -> return Status(false, why, Fix.PICK_MODEL) }
         when (agent) {
             AgentKind.CLAUDE -> {
                 val st = vm.claudeAccount.state.value
@@ -47,7 +47,8 @@ object MemberHealth {
             AgentKind.AGY -> if (!vm.systemConnectionState.value.isHubOnline) return Status(false, "Antigravity is not reachable", Fix.OPEN_TROUBLESHOOT)
             AgentKind.LOCAL -> {}
         }
-        val st = pickModel(vm, m, agent, work)
+        // The normal DM picker can also select provider models outside the curated member list.
+        val st = if (dm) Status(true, model = m.talk.model, effort = m.talk.effort) else pickModel(vm, m, agent, work)
         // signed out of ChatGPT: only a custom provider's model ("@provider/model") can answer, as in Codex chats
         // (no model chosen = Codex's default model)
         if (agent == AgentKind.CODEX && st.ok && vm.codexBackend.state.value == CodexState.SIGNED_OUT &&

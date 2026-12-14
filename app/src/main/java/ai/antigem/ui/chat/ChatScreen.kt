@@ -529,7 +529,16 @@ fun ChatScreen(
     val feedSource = viewModel.screenFeed
     val screenFeedState = remember(feedSource) { pacedMessages(feedSource) { readingOlder.value } }
         .collectAsState(initial = feedSource.value)
-    val messages by remember(screenFeedState) { derivedStateOf(referentialEqualityPolicy()) { screenFeedState.value.messages } }
+    // The conversation and paced feed are collected separately. A late frame must never be
+    // cached by the background row builder under the id of the chat we just switched to.
+    val handoff by viewModel.dmHandoff.collectAsState()
+    val teamDm = handoff?.takeIf { it.owns(currentConv) }
+    val messages by remember(screenFeedState) { derivedStateOf(referentialEqualityPolicy()) {
+        val chat = currentConv
+        val rows = screenFeedState.value.messages.forConversation(chat?.id)
+        val pending = handoff
+        if (chat != null && pending != null && pending.owns(chat)) pending.display(chat.id, rows) else rows
+    } }
     val artifacts by viewModel.artifacts.collectAsState()
     val selectedModelId by viewModel.selectedModelId.collectAsState()
     val availableModels by viewModel.availableModels.collectAsState()
@@ -1126,7 +1135,8 @@ fun ChatScreen(
         if (draftKey != activeDraftKey) {
             // The first send can keep the conversation ID. Any text already typed for the next turn stays in the box.
             val carry = if (chatChanged) {
-                carryDraftToNewChat[0] && currentConv?.title == "New Chat"
+                (carryDraftToNewChat[0] && currentConv?.title == "New Chat") ||
+                    (teamDm?.nativeId == conversationKey && teamDm.fromComposer && teamDm.originId == activeConversationKey)
             } else {
                 activeDraftKey == "new"
             }
@@ -1149,6 +1159,16 @@ fun ChatScreen(
             ToolCallExpansionCache.setChat(conversationKey)
             CodeBlockExpansionCache.setChat(conversationKey)
             ai.antigem.data.audio.ChatReadAloud.stop()
+        }
+    }
+    // A setup failure didn't reach the agent. Return the unsent text without overwriting new typing.
+    if (teamDm != null && teamDm.finished &&
+        (teamDm.nativeId == null || teamDm.confirmed(conversationKey, screenFeedState.value.messages))) {
+        LaunchedEffect(teamDm) {
+            viewModel.consumeTeamDm(teamDm)?.let { unsent ->
+                val draft = inputState.text.toString()
+                inputState.setTextAndPlaceCursorAtEnd(listOf(unsent, draft).filter { it.isNotBlank() }.joinToString("\n"))
+            }
         }
     }
     // Keep the open chat's draft in step with the input, after each frame rather than inside the key press
@@ -1376,7 +1396,8 @@ fun ChatScreen(
     val lastFeed = remember(convKey) { arrayOfNulls<FeedSnapshot>(1) }
     val freshFeed = builtForThisChat ?: instantFeed
     // (never an empty set: rows made while the list was briefly empty would be "kept" as a blank chat)
-    if (freshFeed != null && freshFeed.messages.isNotEmpty()) lastFeed[0] = freshFeed
+    if (messages.isEmpty()) lastFeed[0] = null
+    else if (freshFeed != null && freshFeed.messages.isNotEmpty()) lastFeed[0] = freshFeed
     val feedSnapshot = freshFeed ?: lastFeed[0]?.takeIf { messages.isNotEmpty() }
     /** The messages the rows on screen were made from (the live [messages] may be a frame ahead). */
     val rowMessages = feedSnapshot?.messages ?: emptyList()
@@ -1624,7 +1645,8 @@ fun ChatScreen(
     // Smart auto-scroll during streaming & tool execution: follows live stream and tool calls smoothly without getting stuck
     val lastMsg = rowMessages.lastOrNull()
     val lastToolCalls = lastMsg?.toolCalls.orEmpty()
-    val isRunningOrStreaming = isActivelyRunning || (lastMsg?.isStreaming == true)
+    val isRunningOrStreaming = isActivelyRunning || (lastMsg?.isStreaming == true) ||
+        (teamDm?.finished == false && (teamDm.nativeId == null || lastMsg?.role == MessageRole.USER))
 
     // memory stays bounded: a while after the end of an idle chat is on screen, the rows and the agent's messages go
     // back to the chat's newest part (what was dropped is far above the screen; it loads again when scrolled to)
@@ -3892,7 +3914,7 @@ fun ChatScreen(
                         if (appCmd != null) {
                             handleClaudeCommand(appCmd)
                         } else {
-                            viewModel.sendMessage(text)
+                            if (!viewModel.sendMessage(text)) return@ChatInputBar
                             userSentMessageTrigger++
                         }
                         viewModel.clearDraft(activeDraftKey)
@@ -3916,6 +3938,7 @@ fun ChatScreen(
                     voiceNotesEnabled = isAgyChat,
                     cascadeId = activeConversationKey,
                     focusRequester = chatInputFocusRequester,
+                    messageQueue = viewModel.messageQueue,
                     queuedMessages = queuedMessages,
                     onSendQueuedNow = { viewModel.sendQueuedNow(it) },
                     onDeleteQueued = { viewModel.deleteQueued(it) },
@@ -3933,7 +3956,6 @@ fun ChatScreen(
     if (!isInFloatingWindow) {
         ai.antigem.ui.teams.TeamsMainOverlays(
             vm = viewModel,
-            selectedAgent = currentConv?.agent ?: newChatAgent,
             currentChatId = currentConv?.id
         )
     }
