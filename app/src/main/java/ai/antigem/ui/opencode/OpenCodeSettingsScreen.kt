@@ -497,7 +497,7 @@ fun OpenCodeSettingsScreen(
                     if (lastScanProvider == p.id) scanError?.let {
                         Text(L.modelscan.error(it), fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
                     }
-                    if (counts.scanned > 0) ScanFilterRow(counts, scanFilter, OpenCodeAccent) { scanFilter = it }
+                    if (counts.scanned > 0) ScanFilterRow(counts, scanFilter, OpenCodeAccent, onFilterChange = { scanFilter = it })
                     p.models.filter { ScanKeys.matches(backend.verdictFor(p.id, it.id, p.base_url), scanFilter) }.forEach { model ->
                         Row(Modifier.fillMaxWidth().padding(start = 24.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(model.name?.takeIf { it.isNotBlank() } ?: model.id, fontSize = 11.5.sp, modifier = Modifier.weight(1f),

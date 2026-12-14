@@ -132,9 +132,8 @@ fun OpenCodeModelSheet(backend: OpenCodeChatBackend, onOpenSettings: () -> Unit,
                         ai.antigem.data.scan.scanKindOf(it).isBroken
                     } == true
                 }
-                ScanFilterRow(ai.antigem.data.scan.ScanCounts(models.size, working, broken, scannedModels), scanFilter, OpenCodeAccent) {
-                    scanFilter = it
-                }
+                ScanFilterRow(ai.antigem.data.scan.ScanCounts(models.size, working, broken, scannedModels), scanFilter, OpenCodeAccent,
+                    onFilterChange = { scanFilter = it })
             }
             val shown = models.filter {
                 (shownProvider.isEmpty() || it.id.substringBefore('/') == shownProvider) &&
