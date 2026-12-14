@@ -386,6 +386,7 @@ data class ClaudeHistoryResponse(
     /** A page was asked for (tail_bytes): older entries were left out. A bridge without paging never says so. */
     val has_more: Boolean = false,
     /** A page: its own bytes, and the bytes of the turn right before it (0 from a bridge that does not say). */
+    val first_off: Long = -1,
     val page_bytes: Long = 0,
     val prev_turn_bytes: Long = 0
 )

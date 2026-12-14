@@ -256,6 +256,20 @@ fun LocalTerminalContent(
     // a theme change repaints the terminal in its new colors
     val terminalThemeVersion = ai.antigem.theme.ThemeTerminal.version
     LaunchedEffect(terminalThemeVersion) { currentTerminalView?.onScreenUpdated() }
+    // custom font (~/.termux/font.ttf) for interactive Termux terminals (Term mode & TerminalActivity)
+    val terminalTypeface = if (customSession == null) ai.antigem.theme.ThemeTerminal.typeface else android.graphics.Typeface.MONOSPACE
+    LaunchedEffect(terminalTypeface) { currentTerminalView?.setTypeface(terminalTypeface) }
+    val terminalLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(terminalLifecycleOwner, isVisible, customSession) {
+        if (!isVisible || customSession != null) return@DisposableEffect onDispose {}
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                ai.antigem.theme.ThemeTerminal.refreshIfChangedAsync(context)
+            }
+        }
+        terminalLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { terminalLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val focusCoordinator = LocalAppFocusCoordinator.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
 
@@ -666,6 +680,7 @@ fun LocalTerminalContent(
                         factory = { ctx ->
                             TerminalView(ctx, null).apply {
                                 setTopPadding(if (customSession != null) 0 else statusBarHeightPx)
+                                setTypeface(terminalTypeface)
                                 setTextSize(terminalTextSize)
                                 isFocusable = true
                                 isFocusableInTouchMode = true
@@ -854,6 +869,7 @@ fun LocalTerminalContent(
                         },
                         update = { tv ->
                             tv.setTopPadding(if (customSession != null) 0 else statusBarHeightPx)
+                            tv.setTypeface(terminalTypeface)
                             tv.setTextSize(terminalTextSize)
                             if (tv.currentSession != activeSession.terminalSession) {
                                 tv.attachSession(activeSession.terminalSession)

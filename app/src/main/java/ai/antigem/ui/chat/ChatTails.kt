@@ -59,7 +59,7 @@ internal object ChatTails {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @Volatile private var dir: File? = null
     // the last message and count written per chat (only touched on [io]): an unchanged tail is not written again
-    private val written = HashMap<String, Pair<ChatMessage, Int>>()
+    private val written = LinkedHashMap<String, Pair<java.lang.ref.WeakReference<ChatMessage>, Int>>(16, 0.75f, true)
 
     // chat id → its kept tail, the most recently kept last (guarded by itself)
     private val memory = LinkedHashMap<String, Tail>(16, 0.75f, true)
@@ -264,6 +264,7 @@ internal object ChatTails {
     /** Memory is short: the tails in memory go (the ones on disk stay). */
     fun trimMemory() {
         synchronized(memory) { memory.clear() }
+        io.launch { written.clear() }
     }
 
     /** Chat [chatId] was deleted: its tail goes, in memory and on disk. */
@@ -300,8 +301,8 @@ internal object ChatTails {
         io.launch {
             runCatching {
                 val msgs = tail.messages
-                if (written[tail.chatId]?.let { (last, n) -> last === msgs.last() && n == msgs.size } == true) return@runCatching
                 val file = fileOf(root, tail.agent, tail.chatId)
+                if (written[tail.chatId]?.let { (last, n) -> last.get() === msgs.last() && n == msgs.size } == true && file.isFile) return@runCatching
                 val pieces = msgs.map { json.encodeToString(ChatMessage.serializer(), forDisk(it)) }
                 // whole turns from the newest back, up to FILE_CHARS (the newest turn alone up to FILE_MAX_CHARS)
                 var from = pieces.size
@@ -333,7 +334,8 @@ internal object ChatTails {
                     file.delete()
                     tmp.renameTo(file)
                 }
-                written[tail.chatId] = msgs.last() to msgs.size
+                written[tail.chatId] = java.lang.ref.WeakReference(msgs.last()) to msgs.size
+                while (written.size > KEPT_ON_DISK) written.remove(written.keys.first())
                 prune(root)
             }
         }

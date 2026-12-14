@@ -48,8 +48,8 @@ Soul wins (rule in the fixed prompt).
 | `look` | Face: a pet (built-in kind + colour set, or a picture pet pack) or an emoji + colour, or a picture. See 07-pets.md. |
 | `teams` | Team ids. The first is the **home team** (reporting line). |
 | `reportsTo` | Member id of their lead (default: home team's lead; the user when the member is a lead). |
-| `talk` | Agent, model, thinking level for chats (DMs, groups, side chats). |
-| `work` | Agent, model, thinking level for tasks. Default: same as `talk`. Must be the same **agent** as `talk` (one agent per member, see below). |
+| `talk` | Default agent, model and thinking level for group, team and side chats. |
+| `work` | Agent, model, thinking level for tasks. Default: same as `talk`. Must be the same **agent** as `talk`. |
 | `backupModels` | Optional list of models on the same agent, used only when the main one cannot start (02-runtime.md § Health). |
 | `access` | Talk / Read / Edit / Auto / Full and a ceiling (09-safety.md). Default Edit. |
 | `folder` | Default working folder for tasks (else the team's, else the company's). |
@@ -59,9 +59,9 @@ Soul wins (rule in the fixed prompt).
 | `paused` | Paused members do nothing; letters wait. |
 | `createdAt`, `updatedAt` | |
 
-**One agent per member.** Changing a member's agent is allowed (profile → Agent), but it is a big step: every chat
-of that member starts a new session on the new agent, carried over by a summary. The UI says so before it happens.
-Changing only the model or the thinking level keeps the sessions.
+**One identity across agents.** A new user DM uses the agent and model selected in the chat composer.
+Changing the profile agent starts new group and work sessions. Existing DMs keep their own agent and model.
+The member's identity, notes and life log are shared across these sessions.
 
 **Talk fast, work deep.** The talk model answers in chats (fast and cheap: Sonnet low, GPT mini, Flash). The work
 model does tasks (strong: Opus high, GPT high, Pro). Templates set both; most users never touch it.

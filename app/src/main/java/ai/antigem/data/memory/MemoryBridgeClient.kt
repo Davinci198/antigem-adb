@@ -19,7 +19,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
+import android.util.JsonWriter
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -84,7 +84,7 @@ object MemoryBridgeClient {
     data class SearchResult(val memories: List<Memory>, val history: List<HistoryHit>)
 
     /** One message of a chat for the bridge: user | assistant | summary. */
-    data class Turn(val role: String, val text: String, val at: Long = 0)
+    data class Turn(val role: String, val text: String, val at: Long = 0, val id: String = "")
 
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; explicitNulls = false }
     private val jsonType = "application/json; charset=utf-8".toMediaType()
@@ -97,6 +97,9 @@ object MemoryBridgeClient {
     private suspend fun call(request: Request, http: OkHttpClient = client): Result<JsonObject> = withContext(Dispatchers.IO) {
         runCatching {
             http.newCall(request).execute().use { resp ->
+                if (resp.code == 404 && request.url.pathSegments.last() in setOf("sync-tail", "sync-stream")) {
+                    throw UnsupportedTailSync()
+                }
                 val text = resp.body?.string().orEmpty()
                 if (!text.trimStart().startsWith("{")) {
                     if (resp.code == 404) error("The bridge is too old for Agent memory: update it (Settings → About).")
@@ -132,14 +135,60 @@ object MemoryBridgeClient {
         return post("/context", body, http).mapCatching { it["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }
     }
 
-    /** A chat after a turn: the bridge applies its new memory blocks and (with [history]) rewrites its history file. */
-    suspend fun sync(project: String?, agent: AgentKind, chatId: String, title: String, history: Boolean, turns: List<Turn>): Result<List<Applied>> {
-        val arr = JSONArray()
-        turns.forEach { t -> arr.put(JSONObject().put("role", t.role).put("text", t.text).put("at", t.at)) }
-        val body = JSONObject()
-            .put("project", project.orEmpty()).put("agent", agent.name.lowercase()).put("chat_id", chatId)
-            .put("title", title).put("history", history).put("turns", arr)
-        return post("/sync", body, syncClient).mapCatching { it.field<List<Applied>>("applied").orEmpty() }
+    private class UnsupportedTailSync : Exception()
+
+    internal data class SyncResult(val needFull: Boolean = false, val anchorId: String? = null,
+                                   val revision: String? = null, val replace: Boolean = false)
+
+    /** Old bridges must never receive a page on /sync. */
+    internal suspend fun sync(project: String?, agent: AgentKind, chatId: String, title: String,
+                              history: Boolean, turns: List<Turn>, tail: Boolean, revision: String? = null,
+                              rewind: Boolean = false): SyncResult {
+        val large = history && (if (turns is PagedTurns) turns.spilled
+            else turns.sumOf { it.text.length.toLong() } > 512 * 1024)
+        suspend fun upload(stream: Boolean): SyncResult {
+            val body = object : okhttp3.RequestBody() {
+                override fun contentType() = if (stream) "application/x-ndjson".toMediaType() else jsonType
+                override fun writeTo(sink: okio.BufferedSink) {
+                    val out = sink.outputStream().writer()
+                    val header = JsonWriter(out)
+                    header.beginObject().name("project").value(project.orEmpty()).name("agent").value(agent.name.lowercase())
+                        .name("chat_id").value(chatId).name("title").value(title).name("history").value(history)
+                    if (history) header.name("guarded").value(true)
+                    if (revision != null) header.name("revision").value(revision)
+                    if (rewind) header.name("rewind").value(true)
+                    if (stream) {
+                        header.endObject()
+                        out.write("\n")
+                    } else header.name("turns").beginArray()
+                    for (t in turns) {
+                        val writer = if (stream) JsonWriter(out) else header
+                        writer.beginObject().name("role").value(t.role).name("text").value(t.text)
+                            .name("at").value(t.at).name("id").value(t.id).endObject()
+                        if (stream) out.write("\n")
+                    }
+                    if (stream) out.write("null\n") else header.endArray().endObject()
+                    out.flush()
+                }
+            }
+            val route = when {
+                stream -> "/sync-stream" + if (tail) "?tail=1" else ""
+                tail -> "/sync-tail"
+                else -> "/sync"
+            }
+            val response = call(Request.Builder().url(baseUrl + route).post(body).build(), syncClient).getOrThrow()
+            if (!response.field<List<Applied>>("applied").isNullOrEmpty()) AgentMemory.changed()
+            return SyncResult(response["need_full"]?.jsonPrimitive?.booleanOrNull == true,
+                response["anchor_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                response["revision"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                response["replace"]?.jsonPrimitive?.booleanOrNull == true)
+        }
+        return try {
+            try { upload(large) } catch (e: UnsupportedTailSync) {
+                if (!large) throw e
+                upload(false)
+            }
+        } catch (_: UnsupportedTailSync) { SyncResult(needFull = true) }
     }
 
     /** Removes a chat's history file; that chat is not saved again (new chats are). */

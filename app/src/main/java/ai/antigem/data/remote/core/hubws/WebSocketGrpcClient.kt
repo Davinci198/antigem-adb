@@ -173,6 +173,8 @@ private class WsUnaryCall<S : Any, R : Any>(
     }
 }
 
+internal const val STREAM_OVERFLOW = "Stream consumer fell behind"
+
 private class WsStreamingCall<S : Any, R : Any>(
     private val socket: HubWebSocket,
     override val method: GrpcMethod<S, R>,
@@ -204,7 +206,7 @@ private class WsStreamingCall<S : Any, R : Any>(
         check(executed.compareAndSet(false, true)) { "already executed" }
         val requests = Channel<S>(1)
         // the socket's reader thread must never wait on a slow reader: the replies queue up here instead
-        val responses = Channel<R>(Channel.UNLIMITED)
+        val responses = Channel<R>(64)
         val timeoutMs = timeout.millisOrNull()
 
         job = scope.launch(Dispatchers.IO) {
@@ -229,7 +231,12 @@ private class WsStreamingCall<S : Any, R : Any>(
                 override fun onData(text: String, start: Int, end: Int) {
                     if (ended.get()) return
                     try {
-                        responses.trySend(HubProtoJson.decode(method.responseAdapter, text, start, end))
+                        val result = responses.trySend(HubProtoJson.decode(method.responseAdapter, text, start, end))
+                        if (result.isFailure && !result.isClosed) {
+                            if (conn.calls.remove(id) != null) conn.send(socket.cancelFrame(id))
+                            finish(GrpcException(GrpcStatus.UNAVAILABLE, STREAM_OVERFLOW, null, socket.url),
+                                0, GrpcStatus.UNAVAILABLE)
+                        }
                     } catch (e: Throwable) {
                         if (conn.calls.remove(id) != null) conn.send(socket.cancelFrame(id))
                         finish(GrpcException(GrpcStatus.INTERNAL, "unreadable reply from the hub: ${e.message}", null, socket.url), 200, GrpcStatus.INTERNAL)

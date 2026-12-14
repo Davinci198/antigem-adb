@@ -41,6 +41,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Assignment
@@ -578,10 +582,20 @@ fun TeamChatContent(
     val speaking = speakingMap[chatId]?.let { TeamCore.member(it) }
     val queued = queuedMap[chatId].orEmpty()
     val listState = rememberLazyListState()
-    var text by remember(chatId) { mutableStateOf("") }
+    var input by remember(chatId) { mutableStateOf(TextFieldValue()) }
+    val text = input.text
+    val focus = remember { FocusRequester() }
     var replyTo by remember(chatId) { mutableStateOf<ChatLine?>(null) }
     var mentionBarForced by remember(chatId) { mutableStateOf(false) }
     val context = LocalContext.current
+
+    val lastWord = text.take(input.selection.min).takeLastWhile { !it.isWhitespace() }
+    val typingMention = lastWord.startsWith("@")
+    fun mention(name: String) {
+        input = insertMention(input, name)
+        mentionBarForced = false
+        focus.requestFocus()
+    }
 
     val canScrollUp by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     LaunchedEffect(canScrollUp) { onScrolledChanged?.invoke(canScrollUp) }
@@ -625,9 +639,7 @@ fun TeamChatContent(
                     TeamChatEmptyState(
                         chat = chat,
                         members = chatMembers,
-                        onPickMention = { name ->
-                            text = if (text.isBlank()) "@$name " else "$text @$name "
-                        }
+                        onPickMention = ::mention
                     )
                 }
             }
@@ -716,8 +728,6 @@ fun TeamChatContent(
         }
 
         // @mention suggestions (when typing @ or when toggled by the @ button)
-        val lastWord = text.substringAfterLast(' ').substringAfterLast('\n')
-        val typingMention = lastWord.startsWith("@")
         val showMentions = typingMention || mentionBarForced
         AnimatedVisibility(
             visible = showMentions && chatMembers.isNotEmpty(),
@@ -741,9 +751,7 @@ fun TeamChatContent(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .clickable(role = Role.Button) {
-                                text = if (typingMention) text.dropLast(lastWord.length) + "@${m.name} "
-                                else (if (text.isNotEmpty() && !text.endsWith(" ") && !text.endsWith("\n")) "$text " else text) + "@${m.name} "
-                                mentionBarForced = false
+                                mention(m.name)
                             }
                     ) {
                         Row(
@@ -765,9 +773,7 @@ fun TeamChatContent(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
                                 .clickable(role = Role.Button) {
-                                    text = if (typingMention) text.dropLast(lastWord.length) + "@all "
-                                    else (if (text.isNotEmpty() && !text.endsWith(" ") && !text.endsWith("\n")) "$text " else text) + "@all "
-                                    mentionBarForced = false
+                                    mention("all")
                                 }
                         ) {
                             Row(
@@ -830,10 +836,10 @@ fun TeamChatContent(
                 .navigationBarsPadding()
                 .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 11.dp, bottom = 8.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
                 BasicTextField(
-                    value = text,
-                    onValueChange = { text = it },
+                    value = input,
+                    onValueChange = { input = it },
                     textStyle = TextStyle(
                         color = MaterialTheme.colorScheme.onSurface,
                         fontSize = 15.sp,
@@ -841,9 +847,9 @@ fun TeamChatContent(
                     ),
                     cursorBrush = SolidColor(ClaudeTerracotta),
                     maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
                     decorationBox = { inner ->
-                        Box(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp)) {
                             if (text.isEmpty()) {
                                 Text(
                                     text = L.teams.teamChat.messagePlaceholder(chat.title),
@@ -876,7 +882,8 @@ fun TeamChatContent(
                         active = text.trimStart().startsWith("/task", ignoreCase = true),
                         onClick = {
                             if (!text.trimStart().startsWith("/task ", ignoreCase = true)) {
-                                text = "/task " + text.trimStart()
+                                val task = "/task " + text.trimStart()
+                                input = TextFieldValue(task, TextRange(task.length))
                             }
                         }
                     )
@@ -904,7 +911,7 @@ fun TeamChatContent(
                                     ChatEngine.stop(chatId)
                                 } else if (canSend) {
                                     ChatEngine.postUser(chatId, text.trim(), replyTo?.seq)
-                                    text = ""
+                                    input = TextFieldValue()
                                     replyTo = null
                                     mentionBarForced = false
                                 }
@@ -1400,4 +1407,17 @@ private fun LineMenu(open: Boolean, l: ChatLine, onDismiss: () -> Unit, onReply:
             }
         })
     }
+}
+
+/** Complete the token at the caret, preserving any message that follows it. */
+internal fun insertMention(input: TextFieldValue, name: String): TextFieldValue {
+    val left = input.text.take(input.selection.min)
+    val word = left.takeLastWhile { !it.isWhitespace() }
+    val replacing = word.startsWith("@")
+    val before = if (replacing) left.dropLast(word.length) else left
+    val separator = if (before.isEmpty() || before.last().isWhitespace()) "" else " "
+    val prefix = "$before$separator@$name "
+    val right = input.text.drop(input.selection.max)
+    val after = if (replacing) right.dropWhile { it.isLetterOrDigit() || it == '-' || it == '_' } else right
+    return TextFieldValue(prefix + after.trimStart(' '), TextRange(prefix.length))
 }

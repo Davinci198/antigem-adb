@@ -508,7 +508,7 @@ func (m *Manager) handleTranscript(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "expected ?session=ID[&tail=N[&max_bytes=B][&before_seq=S]|&after_seq=S]")
 		return
 	}
-	t, err := m.ReadTranscript(r.Context(), id, int(tail), int(maxBytes), before, after)
+	t, err := m.readTranscript(r.Context(), id, int(tail), int(maxBytes), before, after, q.Get("memory") == "1")
 	if err != nil {
 		fail(w, err)
 		return

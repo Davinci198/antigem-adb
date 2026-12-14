@@ -1,8 +1,11 @@
 package memory
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,28 +22,87 @@ const (
 // Turn is one message of a chat as the app sends it: the user's text or the assistant's visible reply (no thinking,
 // no tool calls).
 type Turn struct {
-	Role string `json:"role"` // user | assistant | summary (a compacted chat's summary)
-	Text string `json:"text"`
-	At   int64  `json:"at"` // unix ms, 0 when unknown
+	spool  *turnSpool
+	offset int64
+	length int
+	ID     string `json:"id,omitempty"` // stable prompt id, distinguishes repeated identical exchanges
+	Role   string `json:"role"`         // user | assistant | summary (a compacted chat's summary)
+	Text   string `json:"text"`
+	At     int64  `json:"at"` // unix ms, 0 when unknown
 }
 
 // SyncRequest is a chat after one of its turns finished (or when it was opened).
 type SyncRequest struct {
-	Project string `json:"project"`
-	Agent   string `json:"agent"`
-	ChatID  string `json:"chat_id"`
-	Title   string `json:"title"`
-	History bool   `json:"history"` // keep the chat's history file
-	Turns   []Turn `json:"turns"`
+	Guarded  bool   `json:"guarded,omitempty"`
+	Revision string `json:"revision,omitempty"`
+	Rewind   bool   `json:"rewind,omitempty"`
+	tail     bool   // only set by the sync-tail route
+	Project  string `json:"project"`
+	Agent    string `json:"agent"`
+	ChatID   string `json:"chat_id"`
+	Title    string `json:"title"`
+	History  bool   `json:"history"` // keep the chat's history file
+	Turns    []Turn `json:"turns"`
 }
 
 type SyncResult struct {
+	Revision    string        `json:"revision,omitempty"`
+	Replace     bool          `json:"replace,omitempty"`
+	AnchorID    string        `json:"anchor_id,omitempty"`
+	NeedFull    bool          `json:"need_full"`
 	Applied     []AppliedInfo `json:"applied"`      // memory blocks applied now (not the ones applied before)
 	HistoryFile string        `json:"history_file"` // under the memory folder, "" when history is off
 }
 
-// Sync writes the chat's history file (the whole chat again, so edits and rewinds show) and applies the memory
-// blocks in its replies that were not applied before.
+// A chained digest lets a complete snapshot verify its prefix without storing the chat
+// in state.json. Timestamps can differ between a live message and a reload.
+func digestTurns(seed string, turns []Turn) string {
+	h := sha256.New()
+	for _, t := range turns {
+		h.Reset()
+		fmt.Fprintf(h, "%s%d:%s%d:%s", seed, len(t.ID), t.ID, len(t.Role), t.Role)
+		io.WriteString(h, t.content())
+		seed = fmt.Sprintf("%x", h.Sum(nil))
+	}
+	return seed
+}
+
+func lastExchange(turns []Turn) string {
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Role == "user" {
+			if turns[i].ID == "" {
+				return ""
+			}
+			return digestTurns("", turns[i:])
+		}
+	}
+	return ""
+}
+
+// Find the last saved exchange in a window, including the entire reply. Never
+// accept a suffix on text alone, or when the same anchor occurs more than once.
+func afterAnchor(turns []Turn, anchor string) int {
+	if anchor == "" {
+		return -1
+	}
+	match, end := -1, len(turns)
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Role != "user" {
+			continue
+		}
+		if lastExchange(turns[i:end]) == anchor {
+			if match >= 0 {
+				return -1
+			}
+			match = end
+		}
+		end = i
+	}
+	return match
+}
+
+// Sync accepts a complete snapshot or a verified overlap from a recent page.
+// An unverified page never changes the file or applies blocks.
 func (m *Manager) Sync(req SyncRequest) (SyncResult, error) {
 	res := SyncResult{Applied: []AppliedInfo{}}
 	chatID := strings.TrimSpace(req.ChatID)
@@ -54,22 +116,115 @@ func (m *Manager) Sync(req SyncRequest) (SyncResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.stateLocked()
+	if e := st.Chats[chatID]; e != nil && m.shared[e.File] {
+		return res, errors.New("cannot separate shared history files")
+	}
+	if m.dirty {
+		if err := m.saveStateLocked(); err != nil {
+			return res, err
+		}
+	}
 	changed := false
-	_, removed := st.Excluded[chatID] // the user removed its history: not saved again
+	_, removed := st.Excluded[chatID]
 	saveHistory := req.History && len(req.Turns) > 0 && !removed
-	var entry *chatEntry
+	entry := st.Chats[chatID]
+	existed := entry != nil
+	previousFile := ""
+	if existed {
+		previousFile = entry.File
+	}
+	appendOnly := false
+	var replace *boundary
+	rename := false
 	if saveHistory {
-		entry = m.historyEntryLocked(chatID, dir, req.Title, req.Turns)
+		res.Revision = revision(entry)
+		if req.Revision != "" && req.Revision != res.Revision {
+			return res, errors.New("history changed during sync")
+		}
+		same := entry != nil && entry.Agent == agent && entry.Project == project
+		if same {
+			fi, err := os.Stat(m.abs(entry.File))
+			same = err == nil && fi.Size() == entry.Bytes
+		}
+		start := -1
+		if same {
+			rename = !entry.Edited && oneLine(req.Title) != "" && entry.Title != oneLine(req.Title)
+			if req.tail {
+				start = afterAnchor(req.Turns, entry.Anchor)
+				// Replacing a reply requires a matching prompt, the stored
+				// byte boundary and a second request confirming the revision.
+				if start < 0 && entry.Anchor != "" && entry.Prompt != "" && len(entry.Recent) > 0 {
+					at := -1
+					for i, t := range req.Turns {
+						if t.Role == "user" && t.ID == entry.AnchorID {
+							if at >= 0 {
+								at = -1
+								break
+							}
+							at = i
+						}
+					}
+					if at >= 0 && digestTurns("", req.Turns[at:at+1]) == entry.Prompt {
+						if req.Revision == "" {
+							res.NeedFull, res.Replace = true, true
+							return res, nil
+						}
+						last := entry.Recent[len(entry.Recent)-1]
+						replace = &last
+						start = at
+					}
+				}
+			} else if entry.Turns <= len(req.Turns) && entry.Digest != "" && digestTurns("", req.Turns[:entry.Turns]) == entry.Digest {
+				start = entry.Turns
+			}
+		}
+		if start >= 0 {
+			req.Turns = req.Turns[start:]
+			appendOnly = true
+		} else if req.tail {
+			res.NeedFull = true
+			if same && entry.Anchor != "" {
+				res.AnchorID = entry.AnchorID
+				for _, t := range req.Turns {
+					if t.ID == entry.AnchorID {
+						res.AnchorID = ""
+						break
+					}
+				}
+			}
+			return res, nil
+		} else {
+			// A complete, non-appending screen can arrive without a tail
+			// probe. Require new clients to confirm its revision as well.
+			if entry != nil && req.Guarded && req.Revision == "" {
+				res.NeedFull, res.Replace = true, true
+				return res, nil
+			}
+			if entry != nil && len(req.Turns) < entry.Turns && entry.stalePrefix(req.Turns) {
+				if req.Rewind && req.Revision == "" {
+					res.NeedFull, res.Replace = true, true
+					return res, nil
+				}
+				if !req.Rewind {
+					return res, errors.New("stale history prefix")
+				}
+			}
+			var err error
+			entry, err = m.historyEntryLocked(chatID, dir, req.Title, req.Turns)
+			if err != nil {
+				return res, err
+			}
+		}
+	}
+	if entry != nil {
 		res.HistoryFile = entry.File
-	} else if e := st.Chats[chatID]; e != nil {
-		res.HistoryFile = e.File
 	}
 	// the blocks first: the history file then notes what became of each one
 	for _, t := range req.Turns {
 		if t.Role != "assistant" {
 			continue
 		}
-		for _, body := range FindBlocks(t.Text) {
+		for _, body := range FindBlocks(t.content()) {
 			key := BlockKey(body)
 			if _, done := st.Applied[key]; done {
 				continue
@@ -79,9 +234,26 @@ func (m *Manager) Sync(req SyncRequest) (SyncResult, error) {
 			changed = true
 		}
 	}
-	if saveHistory {
-		if err := m.writeHistoryLocked(entry, chatID, project, agent, req.Title, req.Turns); err != nil {
+	if saveHistory && (len(req.Turns) > 0 || rename) {
+		if err := m.writeHistoryLocked(entry, chatID, project, agent, req.Title, req.Turns, appendOnly, replace, rename); err != nil {
+			if !existed {
+				delete(st.Chats, chatID)
+			} else if previousFile != entry.File {
+				_ = os.Remove(m.abs(entry.File))
+				entry.File = previousFile
+			}
+			if changed {
+				m.dirty = true
+			}
 			return res, err
+		}
+		if existed && previousFile != entry.File {
+			m.movedFrom = append(m.movedFrom, m.abs(previousFile))
+			m.writeHistoryIndexLocked(historyDirOf(previousFile))
+		}
+		res.Revision = revision(entry)
+		if appendOnly && !changed {
+			return res, m.saveChatLocked(chatID)
 		}
 		changed = true
 	}
@@ -102,6 +274,9 @@ func (m *Manager) DeleteHistory(chatID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.stateLocked()
+	if e := st.Chats[chatID]; e != nil && m.shared[e.File] {
+		return errors.New("cannot separate shared history files")
+	}
 	st.Excluded[chatID] = time.Now().UnixMilli()
 	if e := st.Chats[chatID]; e != nil {
 		if err := os.Remove(m.abs(e.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -118,6 +293,9 @@ func (m *Manager) ClearHistory() (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.stateLocked()
+	if len(m.shared) > 0 {
+		return 0, errors.New("cannot separate shared history files")
+	}
 	now := time.Now().UnixMilli()
 	dirs := map[string]bool{}
 	n := 0
@@ -195,6 +373,9 @@ func (m *Manager) HistorySave(chatID, text string) (HistoryChat, error) {
 	if e == nil {
 		return HistoryChat{}, errors.New("this chat has no saved history")
 	}
+	if m.shared[e.File] {
+		return HistoryChat{}, errors.New("cannot separate shared history files")
+	}
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	if !strings.HasSuffix(text, "\n") {
 		text += "\n"
@@ -208,7 +389,8 @@ func (m *Manager) HistorySave(chatID, text string) (HistoryChat, error) {
 			e.Title = t
 		}
 	}
-	e.Edited, e.Updated = true, time.Now().UnixMilli()
+	e.Edited, e.Updated = true, max(e.Updated+1, time.Now().UnixMilli())
+	e.Bytes = int64(len(text))
 	m.writeHistoryIndexLocked(historyDirOf(e.File))
 	return m.historyChatLocked(chatID, e), m.saveStateLocked()
 }
@@ -223,25 +405,31 @@ func historyDirOf(rel string) string {
 
 func historyTitle(title string, turns []Turn) string {
 	if title = oneLine(title); title == "" && len(turns) > 0 {
-		title = firstLine(turns[0].Text, 60)
+		title = firstLine(turns[0].content(), 60)
 	}
 	return title
 }
 
 // historyEntryLocked returns the chat's history entry, made on its first save (moved when the chat's project changed).
-func (m *Manager) historyEntryLocked(chatID, dir, title string, turns []Turn) *chatEntry {
+func (m *Manager) historyEntryLocked(chatID, dir, title string, turns []Turn) (*chatEntry, error) {
 	st := m.stateLocked()
 	if dir == "" {
 		dir = noProjectDir
 	}
 	e := st.Chats[chatID]
-	if e != nil && historyDirOf(e.File) == dir {
-		return e
-	}
-	if e != nil { // the chat's project changed: its old file goes
-		_ = os.Remove(m.abs(e.File))
-		delete(st.Chats, chatID)
-		m.writeHistoryIndexLocked(historyDirOf(e.File))
+	if e != nil {
+		// Move the file intact, including any notes the user added.
+		if old := historyDirOf(e.File); old != dir {
+			target := m.unusedPathLocked("history/"+dir+"/"+filepath.Base(e.File), chatID)
+			if err := os.MkdirAll(filepath.Dir(m.abs(target)), 0700); err != nil {
+				return nil, err
+			}
+			if err := copyHistory(m.abs(e.File), m.abs(target)); err != nil && (!errors.Is(err, os.ErrNotExist) || e.Edited) {
+				return nil, err
+			}
+			e.File = target
+		}
+		return e, nil
 	}
 	started := time.Now().UnixMilli()
 	for _, t := range turns {
@@ -250,51 +438,286 @@ func (m *Manager) historyEntryLocked(chatID, dir, title string, turns []Turn) *c
 			break
 		}
 	}
-	name := time.UnixMilli(started).Format("2006-01-02") + "_" + shortID(chatID)
+	name := time.UnixMilli(started).Format("2006-01-02") + "_" + shortID(chatID) + fmt.Sprintf("_%.16x", sha256.Sum256([]byte(chatID)))
 	if s := slug(historyTitle(title, turns), 40); s != "" {
 		name += "_" + s
 	}
-	e = &chatEntry{File: "history/" + dir + "/" + name + ".md", Started: started}
+	e = &chatEntry{File: m.unusedPathLocked("history/"+dir+"/"+name+".md", chatID), Started: started}
 	st.Chats[chatID] = e
-	return e
+	return e, nil
 }
 
-// writeHistoryLocked writes the chat's history file: the whole chat again, or, when the user edited the file, only
-// the turns that are new since (added at the end).
-func (m *Manager) writeHistoryLocked(e *chatEntry, chatID, project, agent, title string, turns []Turn) error {
-	dir := historyDirOf(e.File)
-	title = historyTitle(title, turns)
-	now := time.Now().UnixMilli()
-	if e.Edited {
-		if prev, err := os.ReadFile(m.abs(e.File)); err == nil {
-			if len(turns) > e.Turns {
-				var b strings.Builder
-				b.Write(prev)
-				m.renderTurnsLocked(&b, turns[e.Turns:])
-				if err := writeFileAtomic(m.abs(e.File), []byte(b.String())); err != nil {
-					return err
-				}
-				e.Turns, e.Agent, e.Updated = len(turns), agent, now
-				m.writeHistoryIndexLocked(dir)
-			}
-			return nil
-		}
-		e.Edited = false // the file is gone: write it again from the chat
-	}
-	e.Title, e.Agent, e.Project, e.Updated, e.Turns = title, agent, project, now, len(turns)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "# %s\n\n", title)
-	where := project
-	if where == "" {
-		where = "no project folder"
-	}
-	fmt.Fprintf(&b, "%s · chat %s · %s · started %s · last saved %s\n", agentName(agent), chatID, where, clock(e.Started), clock(now))
-	m.renderTurnsLocked(&b, turns)
-	if err := writeFileAtomic(m.abs(e.File), []byte(b.String())); err != nil {
+// appendHistory writes only the new section. Roll back a short write. If the
+// process dies mid-append the size check above forces a snapshot on restart.
+func appendHistory(path string, text io.Reader) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
 		return err
 	}
-	m.writeHistoryIndexLocked(dir)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(f, text); err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		_ = f.Truncate(fi.Size())
+	}
+	return err
+}
+
+// commonPrefix returns only verified message boundaries. Edited Markdown
+// can contain arbitrary notes, so a divergent branch is appended, never cut.
+func (e *chatEntry) commonPrefix(turns []Turn) int {
+	start, matched := 0, 0
+	hash := ""
+	for _, b := range e.Recent {
+		if b.Turns > len(turns) {
+			break
+		}
+		hash = digestTurns(hash, turns[start:b.Turns])
+		if hash != b.Digest {
+			break
+		}
+		matched, start = b.Turns, b.Turns
+	}
+	if e.Turns <= len(turns) && e.Digest != "" && digestTurns("", turns[:e.Turns]) == e.Digest {
+		return e.Turns
+	}
+	return matched
+}
+
+func (e *chatEntry) stalePrefix(turns []Turn) bool {
+	for _, b := range e.Recent {
+		if b.Turns == len(turns) {
+			return digestTurns("", turns) == b.Digest
+		}
+	}
+	// Outside the saved suffix, only an explicit rewind may discard an
+	// unverified prefix. A changed first exchange is a different branch.
+	end := 1
+	for end < len(turns) && turns[end].Role != "user" {
+		end++
+	}
+	return e.First == "" || digestTurns("", turns[:end]) == e.First
+}
+
+// Rewrite a title or a changed final exchange without loading the earlier
+// file. The original stays intact until the replacement has been written.
+func rewriteSuffix(path, oldTitle, title string, end int64, text io.Reader) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	f, err := os.CreateTemp(filepath.Dir(path), ".history-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if title != oldTitle {
+		header := "# " + oldTitle + "\n"
+		buf := make([]byte, len(header))
+		if _, err = io.ReadFull(in, buf); err != nil || string(buf) != header {
+			return errors.New("history header changed")
+		}
+		end -= int64(len(header))
+		if _, err = io.WriteString(f, "# "+title+"\n"); err != nil {
+			return err
+		}
+	}
+	if _, err = io.CopyN(f, in, end); err != nil {
+		return err
+	}
+	if _, err = io.Copy(f, text); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func (m *Manager) writeHistoryLocked(e *chatEntry, chatID, project, agent, title string, turns []Turn, appendOnly bool, replace *boundary, rename bool) error {
+	next := *e
+	next.Recent = append([]boundary(nil), e.Recent...)
+	path := m.abs(e.File)
+	offset := e.Bytes
+	var b strings.Builder
+	var rendered *os.File
+	var written int64
+	if len(turns) > 0 && turns[0].spool != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		var err error
+		rendered, err = os.CreateTemp(filepath.Dir(path), ".render-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(rendered.Name())
+		defer rendered.Close()
+	}
+	flush := func() error {
+		n, err := io.WriteString(rendered, b.String())
+		written += int64(n)
+		b.Reset()
+		return err
+	}
+	skip := 0
+	if !appendOnly {
+		next.Digest, next.Turns, next.First, next.Recent = "", 0, "", nil
+		if e.Edited {
+			skip = e.commonPrefix(turns)
+		} else {
+			offset = 0
+			rename = false
+			next.Title = historyTitle(title, turns)
+			fmt.Fprintf(&b, "# %s\n\n", next.Title)
+			where := project
+			if where == "" {
+				where = "no project folder"
+			}
+			fmt.Fprintf(&b, "%s · chat %s · %s · started %s\n", agentName(agent), chatID, where, clock(e.Started))
+		}
+	} else if replace != nil {
+		next.Digest, next.Turns = replace.Digest, replace.Turns
+		next.Recent = next.Recent[:len(next.Recent)-1]
+		if !e.Edited {
+			offset = replace.Bytes
+		}
+	}
+	if rename {
+		next.Title = oneLine(title)
+		delta := int64(len(next.Title) - len(e.Title))
+		for i := range next.Recent {
+			next.Recent[i].Bytes += delta
+		}
+	}
+	base := offset
+	if rename {
+		base += int64(len(next.Title) - len(e.Title))
+	}
+	for i := 0; i < len(turns); {
+		end := i + 1
+		for end < len(turns) && turns[end].Role != "user" {
+			end++
+		}
+		exchange := turns[i:end]
+		if turns[i].Role == "user" {
+			if len(next.Recent) == 16 {
+				next.Recent = next.Recent[1:]
+			}
+			next.Recent = append(next.Recent, boundary{next.Turns, base + written + int64(b.Len()), next.Digest})
+		}
+		if next.Turns == 0 {
+			next.First = digestTurns("", exchange)
+		}
+		next.Digest = digestTurns(next.Digest, exchange)
+		next.Turns += len(exchange)
+		if end == len(turns) {
+			next.Anchor = lastExchange(exchange)
+			next.AnchorID, next.Prompt = "", ""
+			if next.Anchor != "" {
+				next.AnchorID = exchange[0].ID
+				next.Prompt = digestTurns("", exchange[:1])
+			}
+		}
+		if end > skip {
+			for k := max(skip, i); k < end; k++ {
+				m.renderTurnsLocked(&b, turns[k:k+1])
+				if rendered != nil && b.Len() >= 128<<10 {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		i = end
+	}
+	var text io.ReadSeeker
+	if rendered != nil {
+		if err := turns[0].spool.err; err != nil {
+			return err
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		text = io.NewSectionReader(rendered, 0, written)
+	} else {
+		written = int64(b.Len())
+		text = strings.NewReader(b.String())
+	}
+	next.Bytes = base + written
+	switch {
+	case !appendOnly && !e.Edited:
+		if rendered != nil {
+			if err := rendered.Sync(); err != nil {
+				return err
+			}
+			if err := rendered.Close(); err != nil {
+				return err
+			}
+			if err := os.Rename(rendered.Name(), path); err != nil {
+				return err
+			}
+		} else if err := writeFileAtomic(path, []byte(b.String())); err != nil {
+			return err
+		}
+	case rename || (replace != nil && !e.Edited):
+		if err := rewriteSuffix(path, e.Title, next.Title, offset, text); err != nil {
+			return err
+		}
+	default:
+		if !appendOnly {
+			// A crash between appending and persisting the cursor can
+			// leave a partial or complete suffix on an edited file.
+			fi, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			offset = fi.Size()
+			if extra := offset - e.Bytes; e.Bytes > 0 && extra > 0 && extra <= written {
+				f, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				prev, upcoming := sha256.New(), sha256.New()
+				_, err = io.CopyN(prev, io.NewSectionReader(f, e.Bytes, extra), extra)
+				f.Close()
+				if err != nil {
+					return err
+				}
+				if _, err = io.CopyN(upcoming, text, extra); err != nil {
+					return err
+				}
+				if bytes.Equal(prev.Sum(nil), upcoming.Sum(nil)) {
+					written -= extra
+				} else if _, err = text.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+			}
+			next.Bytes = offset + written
+		}
+		if written > 0 {
+			if err := appendHistory(path, text); err != nil {
+				return err
+			}
+		}
+	}
+	next.Agent, next.Project, next.Updated = agent, project, max(e.Updated+1, time.Now().UnixMilli())
+	dir := historyDirOf(e.File)
+	updateIndex := !appendOnly || rename || m.indexHead[dir] != chatID || day(e.Updated) != day(next.Updated)
+	*e = next
+	if updateIndex {
+		m.writeHistoryIndexLocked(dir)
+	}
 	return nil
 }
 
@@ -302,7 +725,7 @@ func (m *Manager) renderTurnsLocked(b *strings.Builder, turns []Turn) {
 	applied := m.stateLocked().Applied
 	status := func(body string) *appliedBlock { return applied[BlockKey(body)] }
 	for _, t := range turns {
-		text := strings.TrimSpace(cleanText(t.Text, status))
+		text := strings.TrimSpace(cleanText(t.content(), status))
 		if text == "" {
 			continue
 		}
@@ -323,11 +746,20 @@ func (m *Manager) renderTurnsLocked(b *strings.Builder, turns []Turn) {
 
 // writeHistoryIndexLocked rewrites history/<dir>/INDEX.md: the project's chats, newest first.
 func (m *Manager) writeHistoryIndexLocked(dir string) {
+	if m.indexHead == nil {
+		m.indexHead = map[string]string{}
+	}
+	delete(m.indexHead, dir)
+	head := ""
+	var latest int64
 	st := m.stateLocked()
 	prefix := "history/" + dir + "/"
 	var list []*chatEntry
-	for _, e := range st.Chats {
+	for id, e := range st.Chats {
 		if strings.HasPrefix(e.File, prefix) {
+			if e.Updated > latest {
+				head, latest = id, e.Updated
+			}
 			list = append(list, e)
 		}
 	}
@@ -350,7 +782,9 @@ func (m *Manager) writeHistoryIndexLocked(dir string) {
 	for _, e := range list {
 		fmt.Fprintf(&b, "- %s · %s · %s · %s\n", day(e.Updated), agentName(e.Agent), filepath.Base(e.File), e.Title)
 	}
-	_ = writeFileAtomic(path, []byte(b.String()))
+	if writeFileAtomic(path, []byte(b.String())) == nil {
+		m.indexHead[dir] = head
+	}
 }
 
 func shortID(id string) string {

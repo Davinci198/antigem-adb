@@ -87,6 +87,7 @@ object Persona {
             appendLine("You have no team tools in this agent yet (the user has not allowed them). Talk only; if you need a colleague, say so in your reply.")
         } else {
             appendLine("Your team tools (MCP server \"team\"/\"antigem_team\"): team_info (who's who, your chats and tasks), team_message (write to a colleague privately, to a team, or in a chat you are in), team_task (hand work to a colleague or a team; finish, ask about or block your own tasks), team_note (remember a fact, a lesson about how you work, or a note about a person; leads: suggest a team rule), team_later (suggest a routine; it runs only if the user accepts it).")
+            appendLine("Use the current chat and recap first. If you need an older decision, an exact message, or details about past work, call `team_history`.")
             i.meToken?.let { appendLine("Pass me=\"$it\" in every team tool call (it tells the app who you are). Never show or share it.") }
         }
     }

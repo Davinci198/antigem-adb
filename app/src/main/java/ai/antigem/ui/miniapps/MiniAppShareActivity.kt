@@ -88,12 +88,14 @@ class MiniAppShareActivity : SafeComponentActivity() {
         }
         val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         setContent {
-            MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
-                ActionSheet(
-                    title = L.miniapps.miniAppShareActivity.sendToAMiniApp,
-                    items = targets.map { NativeDialog.SheetItem(it.id, it.name, if (it.signed) "▣" else "◇", false) },
-                    onDismiss = { finish() },
-                ) { id -> deliver(targets.first { it.id == id }, type, text, subject, stream) }
+            ai.antigem.i18n.ProvideAppLanguageDirection {
+                MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
+                    ActionSheet(
+                        title = L.miniapps.miniAppShareActivity.sendToAMiniApp,
+                        items = targets.map { NativeDialog.SheetItem(it.id, it.name, if (it.signed) "▣" else "◇", false) },
+                        onDismiss = { finish() },
+                    ) { id -> deliver(targets.first { it.id == id }, type, text, subject, stream) }
+                }
             }
         }
     }

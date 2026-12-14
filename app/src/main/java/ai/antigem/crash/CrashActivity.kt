@@ -74,21 +74,23 @@ class CrashActivity : SafeComponentActivity() {
         val errorLine = report.substringAfter("\n\n", report).lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
         val summary = ForegroundServiceCrash.summary(errorLine) ?: errorLine
         setContent {
-            val dark = isSystemInDarkTheme()
-            MaterialTheme(
-                colorScheme = if (dark) darkColorScheme(primary = Terracotta, onPrimary = Color.White)
-                else lightColorScheme(primary = Terracotta, onPrimary = Color.White)
-            ) {
-                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    CrashScreen(
-                        errorLine = summary,
-                        report = report,
-                        onReport = { reportOnGitHub(report, summary.replace('\n', ' ')) },
-                        onCopy = { if (copy(report)) toast(L.crash.activity.reportCopied) },
-                        onShare = { share(report) },
-                        onRestart = { restartApp() },
-                        onClose = { finishAndRemoveTask() }
-                    )
+            ai.antigem.i18n.ProvideAppLanguageDirection {
+                val dark = isSystemInDarkTheme()
+                MaterialTheme(
+                    colorScheme = if (dark) darkColorScheme(primary = Terracotta, onPrimary = Color.White)
+                    else lightColorScheme(primary = Terracotta, onPrimary = Color.White)
+                ) {
+                    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        CrashScreen(
+                            errorLine = summary,
+                            report = report,
+                            onReport = { reportOnGitHub(report, summary.replace('\n', ' ')) },
+                            onCopy = { if (copy(report)) toast(L.crash.activity.reportCopied) },
+                            onShare = { share(report) },
+                            onRestart = { restartApp() },
+                            onClose = { finishAndRemoveTask() }
+                        )
+                    }
                 }
             }
         }

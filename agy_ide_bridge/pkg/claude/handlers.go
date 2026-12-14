@@ -153,7 +153,20 @@ func (m *Manager) handleSessionREST(w http.ResponseWriter, r *http.Request, rest
 		}
 		writeJSON(w, http.StatusOK, resp)
 	case action == "subagents" && r.Method == http.MethodGet && len(parts) == 4 && parts[3] == "history":
-		// a subagent's own transcript from a byte offset (read-only: subagents are driven by their parent chat)
+		if budget, err := strconv.ParseInt(r.URL.Query().Get("tail_bytes"), 10, 64); err == nil && budget > 0 {
+			before, err := strconv.ParseInt(r.URL.Query().Get("before_off"), 10, 64)
+			if err != nil {
+				before = -1
+			}
+			plan, err := m.subagentPage(id, parts[2], budget, before)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": err.Error()})
+				return
+			}
+			m.writeHistory(w, id, plan, SessionState{}, true, true, r.URL.Query().Get("preview") == "1")
+			return
+		}
+		// The VS Code incremental API uses a byte offset instead of pages.
 		from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
 		entries, next, err := m.SubagentHistory(id, parts[2], from)
 		if err != nil {

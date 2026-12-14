@@ -5,7 +5,7 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Collections
 
 /**
  * Pictures and voice notes that arrive inside a chat as base64 (an image pasted in a Claude / Codex / OpenCode chat,
@@ -33,7 +33,9 @@ object InlineMediaStore {
     private class Known(val head: String, val tail: String, val file: File)
 
     /** (length, hashCode) of base64 seen in this process → its file. */
-    private val known = ConcurrentHashMap<Long, Known>()
+    private val known = Collections.synchronizedMap(object : LinkedHashMap<Long, Known>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Known>?) = size > 1024
+    })
 
     /** Sets the folder and trims it, off the main thread. Called once from the Application. */
     fun init(context: Context) {
@@ -107,6 +109,14 @@ object InlineMediaStore {
             Log.w(TAG, "Cannot store inline media: ${e.message}")
             null
         }
+    }
+
+    /** A display copy only. Keep the caller's upload (including a reference image's shrunk data) intact. */
+    fun forDisplay(att: ChatAttachment): ChatAttachment {
+        if (att.base64.isNullOrBlank()) return att
+        if (!att.localUri.isNullOrBlank() && !att.localUri.startsWith("data:")) return att.copy(base64 = null)
+        val file = fileFor(att.base64, att.mimeType) ?: return att
+        return att.copy(base64 = null, localUri = "file://$file")
     }
 
     /**
