@@ -85,6 +85,8 @@ import ai.antigem.data.agent.opencode.OpenCodeCustomModel
 import ai.antigem.data.agent.opencode.OpenCodeCustomProvider
 import ai.antigem.data.agent.opencode.OpenCodePreferences
 import ai.antigem.data.agent.opencode.OpenCodeState
+import ai.antigem.data.scan.ScanFilter
+import ai.antigem.data.scan.ScanKeys
 import ai.antigem.data.agent.opencode.a
 import ai.antigem.data.agent.opencode.obj
 import ai.antigem.data.agent.opencode.str
@@ -92,6 +94,8 @@ import ai.antigem.ui.claude.ClaudeCard
 import ai.antigem.ui.components.AppToastHelper
 import ai.antigem.ui.components.ChatToastType
 import ai.antigem.ui.components.OpenCodeAccent
+import ai.antigem.ui.scan.ScanFilterRow
+import ai.antigem.ui.scan.ScanVerdictBadge
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -191,6 +195,12 @@ fun OpenCodeSettingsScreen(
     var restarting by remember { mutableStateOf(false) }
     var showConnect by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<OpenCodeCustomProvider?>(null) }
+    val scanRevision by backend.scanStore.revision.collectAsState()
+    val isScanning by backend.isScanning.collectAsState()
+    val scanningProvider by backend.scanningProvider.collectAsState()
+    val scanProgress by backend.scanProgress.collectAsState()
+    val scanError by backend.scanError.collectAsState()
+    var lastScanProvider by remember { mutableStateOf<String?>(null) }
 
     suspend fun reload() {
         loading = true
@@ -440,6 +450,9 @@ fun OpenCodeSettingsScreen(
                 fontSize = 12.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
             )
             customs.forEach { p ->
+                var scanFilter by remember(p.id) { mutableStateOf(ScanFilter.ALL) }
+                val modelIds = p.models.map { it.id }
+                val counts = scanRevision.let { backend.scanStore.counts("opencode", p.id, modelIds, p.base_url) }
                 HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Outlined.Cloud, null, tint = OpenCodeAccent, modifier = Modifier.size(18.dp))
@@ -464,6 +477,34 @@ fun OpenCodeSettingsScreen(
                             reload()
                         }
                     }) { Icon(Icons.Outlined.Delete, L.common.remove, tint = MaterialTheme.colorScheme.error) }
+                }
+                if (p.kind != "" && p.kind != "openai") {
+                    Text(L.modelscan.notProbeable, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(enabled = !isScanning && modelIds.isNotEmpty(), onClick = {
+                            scanFilter = ScanFilter.ALL
+                            lastScanProvider = p.id
+                            backend.scanProvider(p.id, force = counts.scanned > 0)
+                        }) {
+                            Text(if (counts.scanned > 0) L.modelscan.retest else L.modelscan.scanAll, color = OpenCodeAccent)
+                        }
+                        if (scanningProvider == p.id) Text(
+                            L.modelscan.progress(scanProgress.first, scanProgress.second),
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                        )
+                    }
+                    if (lastScanProvider == p.id) scanError?.let {
+                        Text(L.modelscan.error(it), fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (counts.scanned > 0) ScanFilterRow(counts, scanFilter, OpenCodeAccent) { scanFilter = it }
+                    p.models.filter { ScanKeys.matches(backend.verdictFor(p.id, it.id, p.base_url), scanFilter) }.forEach { model ->
+                        Row(Modifier.fillMaxWidth().padding(start = 24.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(model.name?.takeIf { it.isNotBlank() } ?: model.id, fontSize = 11.5.sp, modifier = Modifier.weight(1f),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            backend.verdictFor(p.id, model.id, p.base_url)?.let { ScanVerdictBadge(it) }
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
