@@ -147,6 +147,12 @@ fun ModelSelectorBottomSheet(
                 onRefresh = onRefresh,
                 actions = if (groups.size > 1) ({ EditGroupsAction(editing, AgyAccent) { editing = !editing } }) else null
             )
+            Text(
+                "${L.modelscan.notProbeable} · ${L.modelscan.agyDetail}",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                modifier = Modifier.padding(bottom = 6.dp)
+            )
             when {
                 editing -> EditGroupsBanner(AgyAccent) { editing = false }
                 groups.any { it.fiveHour != null } ->

@@ -64,6 +64,12 @@ import ai.antigem.data.agent.codex.CodexChatBackend
 import ai.antigem.data.agent.codex.CodexPending
 import ai.antigem.data.agent.codex.CodexPreferences
 import ai.antigem.data.agent.codex.CodexTranscript
+import ai.antigem.data.agent.codex.codexProviderOf
+import ai.antigem.data.agent.codex.codexRawModel
+import ai.antigem.data.agent.claude.ClaudeProviderTestResult
+import ai.antigem.data.scan.ScanCounts
+import ai.antigem.data.scan.ScanFilter
+import ai.antigem.data.scan.ScanKeys
 import ai.antigem.data.agent.opencode.a
 import ai.antigem.data.agent.opencode.o
 import ai.antigem.data.agent.opencode.str
@@ -74,6 +80,8 @@ import ai.antigem.ui.agents.ApprovalChoice
 import ai.antigem.ui.agents.ApprovalItem
 import ai.antigem.ui.claude.ControlChip
 import ai.antigem.ui.components.CodexAccent
+import ai.antigem.ui.scan.ScanFilterRow
+import ai.antigem.ui.scan.ScanVerdictBadge
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -377,6 +385,8 @@ fun codexQuotaWindows(limits: ai.antigem.data.agent.codex.CodexRateLimits?): Lis
 @Composable
 fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
     val availableModels by backend.availableModels.collectAsState()
+    val providers by backend.providers.collectAsState()
+    val scanRevision by backend.scanStore.revision.collectAsState()
     val models = remember(availableModels, apiModelsOnly) {
         if (apiModelsOnly) availableModels.filter { ai.antigem.data.agent.codex.codexProviderOf(it.id).isNotEmpty() } else availableModels
     }
@@ -390,6 +400,16 @@ fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSet
     var query by remember { mutableStateOf("") }
     // the provider chip last picked ("" = All); a provider that is gone shows All
     var filter by remember { mutableStateOf(backend.prefs.pickerProvider()) }
+    var scanFilter by remember { mutableStateOf(ScanFilter.ALL) }
+    // The provider-prefixed id is the bridge's source of truth; account models have no endpoint to probe.
+    val verdicts = remember(scanRevision, providers, models) {
+        models.mapNotNull { model ->
+            providers.firstOrNull { it.id == codexProviderOf(model.id) }
+                ?.let { provider -> backend.verdictFor(provider, codexRawModel(model.id)) }
+                ?.let { model.id to it }
+        }.toMap()
+    }
+    fun verdict(id: String): ClaudeProviderTestResult? = verdicts[id]
     LaunchedEffect(Unit) {
         backend.refreshModels()
         backend.refreshRateLimits()
@@ -430,7 +450,17 @@ fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSet
                 query.isBlank() || m.displayName.contains(query, true) || m.id.contains(query, true) || m.description.contains(query, true)
             val ownShown = if (shownProvider.isEmpty() || shownProvider == OWN_MODELS) own.filter(::matches) else emptyList()
             val custom = byProvider.filterKeys { shownProvider.isEmpty() || it == shownProvider }
-                .mapValues { (_, list) -> list.filter(::matches) }.filterValues { it.isNotEmpty() }
+                .mapValues { (_, list) ->
+                    list.filter { matches(it) && ScanKeys.matches(verdict(it.id), scanFilter) }
+                }.filterValues { it.isNotEmpty() }
+            val customModels = byProvider.filterKeys { shownProvider.isEmpty() || it == shownProvider }.values.flatten()
+            val scanned = customModels.mapNotNull { verdict(it.id) }
+            val counts = ScanCounts(
+                total = customModels.size,
+                working = scanned.count { ai.antigem.data.scan.scanKindOf(it).isWorking },
+                broken = scanned.count { ai.antigem.data.scan.scanKindOf(it).isBroken },
+                scanned = scanned.size
+            )
             if (windows.isNotEmpty() && ownShown.isNotEmpty()) {
                 ai.antigem.ui.models.QuotaGroupHeader(title = L.codex.chatUi.allModels, accent = CodexAccent, count = own.size, windows = windows)
             } else Spacer(Modifier.height(10.dp))
@@ -449,6 +479,10 @@ fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSet
                 }
                 Spacer(Modifier.height(8.dp))
             }
+            if (counts.scanned > 0) {
+                ScanFilterRow(counts, scanFilter, CodexAccent, { scanFilter = it })
+                Spacer(Modifier.height(8.dp))
+            }
             error?.let { Text(it, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp)) }
             val onPickModel: (String) -> Unit = { id ->
                 if (isRunning) {
@@ -463,7 +497,9 @@ fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSet
                 }
             }
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
-                items(ownShown, key = { it.id }) { m -> CodexModelRow(m, m.id == selected) { onPickModel(m.id) } }
+                if (scanFilter == ScanFilter.ALL) {
+                    items(ownShown, key = { it.id }) { m -> CodexModelRow(m, m.id == selected, null, true) { onPickModel(m.id) } }
+                }
                 custom.forEach { (_, list) ->
                     val providerName = list.first().baseName
                     item(key = "provider:" + ai.antigem.data.agent.codex.codexProviderOf(list.first().id)) {
@@ -473,7 +509,7 @@ fun CodexModelSheet(backend: CodexChatBackend, apiModelsOnly: Boolean, onOpenSet
                             modifier = Modifier.padding(top = 12.dp, bottom = 4.dp, start = 4.dp)
                         )
                     }
-                    items(list, key = { it.id }) { m -> CodexModelRow(m, m.id == selected) { onPickModel(m.id) } }
+                    items(list, key = { it.id }) { m -> CodexModelRow(m, m.id == selected, verdict(m.id), false) { onPickModel(m.id) } }
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -491,7 +527,13 @@ private const val OWN_MODELS = "_own"
 
 /** One model of the picker; [onPick] selects it. */
 @Composable
-private fun CodexModelRow(m: ai.antigem.domain.model.AiModel, isOn: Boolean, onPick: () -> Unit) {
+private fun CodexModelRow(
+    m: ai.antigem.domain.model.AiModel,
+    isOn: Boolean,
+    verdict: ClaudeProviderTestResult?,
+    notProbeable: Boolean,
+    onPick: () -> Unit
+) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = if (isOn) CodexAccent.copy(alpha = 0.1f) else MaterialTheme.colorScheme.surface,
@@ -505,7 +547,9 @@ private fun CodexModelRow(m: ai.antigem.domain.model.AiModel, isOn: Boolean, onP
                 if (m.description.isNotBlank()) Text(
                     m.description, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f), maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
+                if (notProbeable) Text(L.modelscan.notProbeable, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
             }
+            verdict?.let { ScanVerdictBadge(it, Modifier.padding(end = 8.dp)) }
             if (isOn) Icon(Icons.Outlined.Check, null, tint = CodexAccent, modifier = Modifier.size(20.dp))
         }
     }
