@@ -1,5 +1,7 @@
 package ai.antigem.data.agent.opencode
 
+import ai.antigem.data.agent.claude.ClaudeProviderTestResponse
+import ai.antigem.data.agent.claude.ClaudeProviderTestResult
 import ai.antigem.data.memory.memoryPage
 import ai.antigem.ui.chat.ChatPerf
 import ai.antigem.data.preferences.AuthPreferences
@@ -86,6 +88,9 @@ private data class FetchModelsResponse(val success: Boolean = false, val error: 
 
 @Serializable
 private data class FetchModelsRequest(val kind: String, val base_url: String, val api_key: String, val id: String)
+
+@Serializable
+private data class ScanOneRequest(val id: String, val kind: String, val base_url: String, val api_key: String, val model: String)
 
 /** An install / update of OpenCode running on the bridge (its log grows while it runs). */
 @Serializable
@@ -446,5 +451,15 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
         val r = OpenCodeJson.decodeFromString<FetchModelsResponse>(execute(Request.Builder().url(url("/custom-providers/fetch-models")).post(body).build()))
         if (!r.success) error(r.error ?: "Could not list the models")
         r.models
+    }
+
+    /** One non-streaming completion; an empty key is resolved on the bridge, never in the app. */
+    suspend fun scanCustomProvider(provider: OpenCodeCustomProvider, model: String, apiKey: String = ""): Result<ClaudeProviderTestResult> = runCatching {
+        val body = OpenCodeJson.encodeToString(ScanOneRequest(provider.id, provider.kind, provider.base_url, apiKey, model)).toRequestBody(jsonType)
+        val r = OpenCodeJson.decodeFromString<ClaudeProviderTestResponse>(
+            execute(Request.Builder().url(url("/custom-providers/scan-one")).post(body).build())
+        )
+        if (!r.success) error(r.error ?: "The bridge refused the probe")
+        r.result ?: error("The bridge returned no probe verdict")
     }
 }

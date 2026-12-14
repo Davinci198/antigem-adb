@@ -13,6 +13,9 @@ import ai.antigem.domain.model.ChatMessage
 import ai.antigem.domain.model.Conversation
 import ai.antigem.domain.model.ToolCall
 import ai.antigem.data.agent.claude.isBridgeUnreachable
+import ai.antigem.data.agent.claude.ClaudeProviderTestResult
+import ai.antigem.data.scan.ModelScanEngine
+import ai.antigem.data.scan.ModelScanStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -125,6 +129,56 @@ class OpenCodeChatBackend(
     val selectedModelId: StateFlow<String> = _selectedModelId.asStateFlow()
     private val _providers = MutableStateFlow<List<OpenCodeProviderInfo>>(emptyList())
     val providers: StateFlow<List<OpenCodeProviderInfo>> = _providers.asStateFlow()
+
+    val scanStore by lazy { ModelScanStore.shared(application) }
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+    private val _scanningProvider = MutableStateFlow<String?>(null)
+    val scanningProvider: StateFlow<String?> = _scanningProvider.asStateFlow()
+    private val _scanProgress = MutableStateFlow(0 to 0)
+    val scanProgress: StateFlow<Pair<Int, Int>> = _scanProgress.asStateFlow()
+    private val _scanError = MutableStateFlow<String?>(null)
+    val scanError: StateFlow<String?> = _scanError.asStateFlow()
+
+    fun verdictFor(providerId: String, modelId: String, baseUrl: String? = null): ClaudeProviderTestResult? =
+        scanStore.verdict("opencode", providerId, modelId, baseUrl)
+
+    /** Scan saved custom providers only; OpenCode integrations have no custom endpoint to probe here. */
+    fun scanProvider(providerId: String, force: Boolean = false) {
+        if (_isScanning.value || providerId.isBlank()) return
+        _isScanning.value = true
+        _scanningProvider.value = providerId
+        _scanError.value = null
+        backendScope.launch {
+            try {
+                val provider = client.customProviders().getOrThrow().firstOrNull { it.id == providerId }
+                    ?: error("Custom provider not found")
+                if (provider.kind != "" && provider.kind != "openai") {
+                    _scanError.value = L.modelscan.notProbeable
+                    return@launch
+                }
+                val ids = provider.models.map { it.id }.filter { it.isNotBlank() }.distinct()
+                if (force) scanStore.clearProvider("opencode", providerId, provider.base_url)
+                val pending = if (force) ids else scanStore.unscanned("opencode", providerId, ids, provider.base_url)
+                _scanProgress.value = 0 to pending.size
+                ModelScanEngine().scan(pending, probe = { model ->
+                    client.scanCustomProvider(provider, model).getOrElse {
+                        ClaudeProviderTestResult(model = model, error = it.message ?: "The bridge is not reachable")
+                    }
+                }, onVerdict = { model, result ->
+                    scanStore.recordProgress("opencode", providerId, model, result, provider.base_url)
+                    _scanProgress.update { (done, _) -> (done + 1) to pending.size }
+                })
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scanError.value = e.message ?: "The bridge is not reachable"
+            } finally {
+                _scanningProvider.value = null
+                _isScanning.value = false
+            }
+        }
+    }
 
     private val _modelVariants = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     /** Each model's thinking levels ("provider/model" → OpenCode's variant ids: "low", "high", "none"…), from the model list. */
