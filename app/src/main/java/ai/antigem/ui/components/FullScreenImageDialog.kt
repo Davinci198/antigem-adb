@@ -57,37 +57,9 @@ fun FullScreenImageDialog(
     val dialogSnackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
-    val memKey = remember(imageUrl) { ai.antigem.data.remote.HubMediaResolver.normalizeKey(imageUrl) }
-    var resolvedUri by remember(imageUrl) {
-        mutableStateOf(if (imageUrl.isNotBlank()) ai.antigem.data.remote.HubMediaResolver.getResolvedUriSync(context, imageUrl) else "")
-    }
-
-    LaunchedEffect(imageUrl) {
-        if (imageUrl.isNotBlank() && !ai.antigem.data.remote.HubMediaResolver.isLocalOrCached(context, imageUrl)) {
-            val res = ai.antigem.data.remote.HubMediaResolver.resolveMediaUri(context, imageUrl)
-            if (res.isNotBlank()) {
-                resolvedUri = res
-            }
-        }
-    }
-
-    val finalUri = resolvedUri.ifBlank { imageUrl }
-    val coilData: Any? = remember(finalUri, memKey) {
-        val cachedFile = ai.antigem.data.remote.HubMediaResolver.cachedFile(memKey)
-        when {
-            cachedFile != null -> cachedFile
-            finalUri.startsWith("data:image/") -> {
-                try {
-                    val b64 = finalUri.substringAfter("base64,")
-                    android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                } catch (_: Exception) {
-                    finalUri
-                }
-            }
-            finalUri.isNotBlank() -> finalUri
-            else -> null
-        }
-    }
+    val finalUri = chatImageSource(imageUrl).orEmpty()
+    val coilData = finalUri.takeIf { it.isNotBlank() }
+    val memKey = remember(finalUri) { if (finalUri.startsWith("data:")) "" else ai.antigem.data.remote.HubMediaResolver.normalizeKey(finalUri) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -136,7 +108,7 @@ fun FullScreenImageDialog(
                 if (coilData != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(coilData)
+                            .chatData(coilData)
                             .memoryCacheKey(memKey.ifBlank { null })
                             .setHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36 AntiGem/1.0")
                             .decoderFactory(SvgDecoder.Factory())

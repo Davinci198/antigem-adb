@@ -65,8 +65,13 @@ func (h *Handler) AgyStepHandler(w http.ResponseWriter, r *http.Request) {
 		header = security.BuildFramedHeader(h.SecToken)
 	}
 
+	memory := r.URL.Path == "/api/agy/memory-steps"
+	body := agyStepsRequest(cascade, index)
+	if memory {
+		body = append(body, 4<<3, 2) // trajectory_verbosity = PROD_UI
+	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
-		"http://127.0.0.1:"+h.HubManager.HubPort+agyStepsMethod, bytes.NewReader(agyStepsRequest(cascade, index)))
+		"http://127.0.0.1:"+h.HubManager.HubPort+agyStepsMethod, bytes.NewReader(body))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
 		return
@@ -84,7 +89,26 @@ func (h *Handler) AgyStepHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": fmt.Sprintf("hub answered %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))})
 		return
 	}
-	out, err := pickAgySteps(bufio.NewReaderSize(resp.Body, 64<<10), index)
+	var out []byte
+	reader := bufio.NewReaderSize(resp.Body, 64<<10)
+	if memory && r.URL.Query().Get("stream") == "1" {
+		w.Header().Set("Content-Type", "application/x-antigem-steps")
+		w.Header().Set("Cache-Control", "no-store")
+		bw := bufio.NewWriterSize(w, 64<<10)
+		if err := sendMemorySteps(bw, reader, r.URL.Query().Get("tail") == "1"); err == nil {
+			_ = bw.Flush()
+		}
+		return
+	}
+	if memory {
+		out, err = agyMemorySteps(reader)
+		if errors.Is(err, errAgyStepTooBig) {
+			http.Error(w, "Chat text exceeds the memory sync limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+	} else {
+		out, err = pickAgySteps(reader, index)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": err.Error()})
 		return

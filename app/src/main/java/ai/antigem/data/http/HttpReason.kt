@@ -16,6 +16,7 @@ package ai.antigem.data.http
  */
 object HttpReason {
 
+    // i18n: off (HTTP reason phrases are ASCII protocol text; WebResourceResponse throws on non-ASCII)
     /** The standard phrase for [code], always ASCII. Unknown codes get "Status" rather than an empty phrase. */
     fun of(code: Int): String = when (code) {
         200 -> "OK"
@@ -42,6 +43,7 @@ object HttpReason {
         504 -> "Gateway Timeout"
         else -> "Status"
     }
+    // i18n: on
 
     /**
      * [phrase] when `WebResourceResponse` can take it — printable ASCII and not blank — else [of] for [code]. A server's

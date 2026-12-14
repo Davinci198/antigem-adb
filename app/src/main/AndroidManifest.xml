@@ -322,7 +322,7 @@
             android:permission="${applicationId}.permission.RUN_COMMAND">
             <intent-filter>
                 <action android:name="ai.antigem.app.request_storage_permissions" />
-                <action android:name="ai.antigem.app.reload_style" />
+                <action android:name="${applicationId}.app.reload_style" />
             </intent-filter>
         </receiver>
 

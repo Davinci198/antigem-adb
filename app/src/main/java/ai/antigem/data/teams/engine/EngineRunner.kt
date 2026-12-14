@@ -19,6 +19,10 @@ import ai.antigem.data.remote.AgyHubClient
 import ai.antigem.data.remote.AndroidLocalBridgeServer
 import ai.antigem.data.remote.LocalServerAuth
 import ai.antigem.data.teams.Access
+import ai.antigem.data.teams.TeamSession
+import ai.antigem.domain.chat.TrajectoryEngine
+import ai.antigem.domain.model.ChatMessage
+import ai.antigem.domain.model.Conversation
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.ui.chat.ChatViewModel
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +62,19 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
 
     private val hub by lazy { AgyHubClient() }
 
+    /** Read existing messages without attaching, starting a turn or changing the chat on screen. */
+    internal suspend fun historyPages(session: TeamSession, consume: (List<ChatMessage>) -> Boolean) {
+        val id = session.nativeChatId
+        when (session.agent) {
+            AgentKind.AGY -> {
+                val steps = hub.getCascadeTrajectorySteps(id).getOrThrow()
+                consume(TrajectoryEngine().ingestStepsDirect(steps, id))
+            }
+            AgentKind.LOCAL -> error("Unsupported Teams agent")
+            else -> vm.memoryPages(Conversation(id = id, agent = session.agent), false, consume)
+        }
+    }
+
     private val baseUrl get() = "http://127.0.0.1:${AndroidLocalBridgeServer.DEFAULT_PORT}"
     private val deviceHeaders: Map<String, String>
         get() = LocalServerAuth.key(app).takeIf { it.isNotBlank() }?.let { mapOf("X-Device-Id" to it) }.orEmpty()
@@ -96,10 +113,9 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
             val b = newOpenCode()
             if (b.state.value.isBlocking) b.refreshStatus()
             if (b.state.value.isBlocking) { b.stop(); error("OpenCode is not available: ${b.state.value.label}") }
-            applyOpenCodeAgent(s)
+            try { applyOpenCodeAgent(s) } catch (e: Throwable) { b.stop(); throw e }
             b.teamAgent = openCodeAgentId(s.sessionId)
             b.startNewChat()
-            delay(150)
             val id = b.currentConversation.value?.id ?: run { b.stop(); error("Could not create the OpenCode chat") }
             s.folder?.let { b.setWorkspaceOfNewChat(it) }
             val targetModel = s.model.ifBlank { defaultModelFor(AgentKind.OPENCODE, b.resolvedDefaultModel()) }
@@ -334,9 +350,18 @@ class EngineRunner(private val app: Application, private val scope: CoroutineSco
             })
             put("deny", JsonArray(listOf(JsonPrimitive("${OPENCODE_SERVER}_*"))))
         }
-        OpenCodeBridgeClient().crew(change).getOrThrow()
-        // the config reload reconnects the MCP servers: give OpenCode a moment before the first prompt
-        delay(1500)
+        val client = OpenCodeBridgeClient()
+        client.crew(change).getOrThrow()
+        // The bridge already awaited the config reload. Only wait while the Teams MCP is reconnecting.
+        // A missing live entry can mean OpenCode connects it on the first session.
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1_500L
+        while (true) {
+            val left = deadline - android.os.SystemClock.elapsedRealtime()
+            if (left <= 0L) break
+            val server = client.mcpList(timeoutMs = left).getOrNull()?.firstOrNull { it.name == OPENCODE_SERVER }
+            if (server?.status != "pending") break
+            delay(100)
+        }
     }
 
     /** Removes a session's hidden OpenCode agent (the session was deleted). */

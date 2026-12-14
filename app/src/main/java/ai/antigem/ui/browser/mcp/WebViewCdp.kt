@@ -52,7 +52,7 @@ class CdpSession private constructor(private val socket: LocalSocket, val target
 
     companion object {
         private const val TAG = "WebViewCdp"
-        private const val MAX_FRAME = 256L * 1024 * 1024
+        private const val MAX_MESSAGE = 16L * 1024 * 1024
 
         fun socketName() = "webview_devtools_remote_${Process.myPid()}"
 
@@ -61,32 +61,8 @@ class CdpSession private constructor(private val socket: LocalSocket, val target
             soTimeout = 5000
         }
 
-        private fun readHead(input: InputStream): String {
-            val buf = ByteArrayOutputStream()
-            while (true) {
-                val b = input.read()
-                if (b < 0) throw EOFException("DevTools closed the connection")
-                buf.write(b)
-                val n = buf.size()
-                if (n >= 4) {
-                    val a = buf.toByteArray()
-                    if (a[n - 4] == '\r'.code.toByte() && a[n - 3] == '\n'.code.toByte() && a[n - 2] == '\r'.code.toByte() && a[n - 1] == '\n'.code.toByte()) break
-                }
-                if (n > 64 * 1024) throw IOException("DevTools sent an oversized header")
-            }
-            return buf.toString("ISO-8859-1")
-        }
-
-        private fun readExactly(input: InputStream, size: Int): ByteArray {
-            val out = ByteArray(size)
-            var read = 0
-            while (read < size) {
-                val n = input.read(out, read, size - read)
-                if (n < 0) throw EOFException("DevTools closed the connection")
-                read += n
-            }
-            return out
-        }
+        private fun readHead(input: InputStream): String =
+            Ws.readHead(input) ?: throw EOFException("DevTools closed the connection")
 
         /** `GET /json/list`: the WebView pages DevTools can attach to. Blocking. */
         fun listTargets(): JSONArray {
@@ -101,7 +77,8 @@ class CdpSession private constructor(private val socket: LocalSocket, val target
                     line.indexOf(':').takeIf { it > 0 }?.let { line.substring(0, it).trim().lowercase() to line.substring(it + 1).trim() }
                 }.toMap()
                 val body = when {
-                    headers["content-length"] != null -> readExactly(input, headers.getValue("content-length").toInt())
+                    headers["content-length"] != null -> Ws.readExactly(input,
+                        headers.getValue("content-length").toInt().also { require(it in 0..MAX_MESSAGE.toInt()) })
                     headers["transfer-encoding"]?.contains("chunked") == true -> {
                         val out = ByteArrayOutputStream()
                         while (true) {
@@ -113,12 +90,23 @@ class CdpSession private constructor(private val socket: LocalSocket, val target
                             }
                             val size = sizeLine.toString().substringBefore(';').trim().toInt(16)
                             if (size == 0) break
-                            out.write(readExactly(input, size))
-                            readExactly(input, 2)
+                            require(size >= 0 && size <= MAX_MESSAGE - out.size())
+                            out.write(Ws.readExactly(input, size))
+                            Ws.readExactly(input, 2)
                         }
                         out.toByteArray()
                     }
-                    else -> input.readBytes()
+                    else -> {
+                        val buf = okio.Buffer()
+                        val chunk = ByteArray(8192)
+                        while (true) {
+                            val n = input.read(chunk)
+                            if (n < 0) break
+                            require(n <= MAX_MESSAGE - buf.size)
+                            buf.write(chunk, 0, n)
+                        }
+                        buf.readByteArray()
+                    }
                 }
                 return JSONArray(String(body, Charsets.UTF_8))
             } finally {
@@ -159,42 +147,13 @@ class CdpSession private constructor(private val socket: LocalSocket, val target
     }
 
     private fun readLoop() {
-        val message = ByteArrayOutputStream()
         try {
             while (!closed) {
-                val b0 = input.read()
-                if (b0 < 0) break
-                val b1 = input.read()
-                if (b1 < 0) break
-                val fin = b0 and 0x80 != 0
-                val opcode = b0 and 0x0F
-                var length = (b1 and 0x7F).toLong()
-                if (length == 126L) {
-                    val ext = readExactly(input, 2)
-                    length = ((ext[0].toInt() and 0xFF) shl 8 or (ext[1].toInt() and 0xFF)).toLong()
-                } else if (length == 127L) {
-                    val ext = readExactly(input, 8)
-                    length = 0
-                    for (x in ext) length = (length shl 8) or (x.toLong() and 0xFF)
-                }
-                if (length > MAX_FRAME) throw IOException("DevTools frame too large ($length bytes)")
-                val mask = if (b1 and 0x80 != 0) readExactly(input, 4) else null
-                val payload = readExactly(input, length.toInt())
-                if (mask != null) for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
-                when (opcode) {
-                    0x8 -> break
-                    0x9 -> writeFrame(payload, 0xA)
-                    0xA -> Unit
-                    0x0, 0x1, 0x2 -> {
-                        message.write(payload)
-                        if (fin) {
-                            val text = message.toString("UTF-8")
-                            message.reset()
-                            dispatch(text)
-                        }
-                    }
-                }
+                val message = Ws.read(input, MAX_MESSAGE) { writeFrame(it, 0xA) } ?: break
+                dispatch(String(message.data, Charsets.UTF_8))
             }
+        } catch (_: OutOfMemoryError) {
+            // Drop the session and its pending requests in finally.
         } catch (e: Exception) {
             if (!closed) Log.d(TAG, "DevTools connection to $targetId ended: ${e.message}")
         } finally {
@@ -203,7 +162,7 @@ class CdpSession private constructor(private val socket: LocalSocket, val target
     }
 
     private fun dispatch(text: String) {
-        val json = runCatching { JSONObject(text) }.getOrNull() ?: return
+        val json = try { JSONObject(text) } catch (_: org.json.JSONException) { return }
         if (json.has("id")) {
             pending.remove(json.optInt("id"))?.complete(json)
         } else {
@@ -406,7 +365,10 @@ object BrowserCdp {
             if (sessions.isEmpty()) ai.antigem.ui.browser.WebDebug.drop("cdp")
         }
         sessions[tabId] = session
-        runCatching { session.send("Network.enable", JSONObject().put("maxPostDataSize", 0), 5000) }
+        runCatching { session.send("Network.enable", JSONObject()
+            .put("maxTotalBufferSize", 4 * 1024 * 1024)
+            .put("maxResourceBufferSize", 1024 * 1024)
+            .put("maxPostDataSize", 0), 5000) }
         // Lets background tabs keep keyboard focus, so typing still lands while the user is elsewhere in the app
         runCatching { session.send("Emulation.setFocusEmulationEnabled", JSONObject().put("enabled", true), 5000) }
     }

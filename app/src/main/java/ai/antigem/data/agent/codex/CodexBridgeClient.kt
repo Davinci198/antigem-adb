@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.codex
 
+import ai.antigem.data.memory.memoryPage
 import ai.antigem.ui.chat.ChatPerf
 import ai.antigem.data.agent.opencode.bool
 import ai.antigem.data.agent.opencode.long
@@ -121,7 +122,7 @@ class CodexBridgeClient(private val bridge: AgyBridgeService = AgyBridgeService.
         rpcSized(method, params, timeoutMs).map { it.first }
 
     /** [rpc], with the size of the answer in chars (a chat's history is read in pages up to a size). */
-    suspend fun rpcSized(method: String, params: JsonElement? = null, timeoutMs: Long? = null, preview: Boolean = false): Result<Pair<JsonElement, Int>> = runCatching {
+    suspend fun rpcSized(method: String, params: JsonElement? = null, timeoutMs: Long? = null, preview: Boolean = false, memory: Boolean = false): Result<Pair<JsonElement, Int>> = runCatching {
         val body = buildJsonObject {
             put("method", method)
             put("params", params ?: JsonObject(emptyMap()))
@@ -129,10 +130,13 @@ class CodexBridgeClient(private val bridge: AgyBridgeService = AgyBridgeService.
         }
         val perfStart = if (ChatPerf.on) System.nanoTime() else 0L
         // preview: big tool outputs of a history page come cut (read whole when a card is opened)
-        val text = execute(post(if (preview) "/rpc?preview=1" else "/rpc", body))
+        val request = post(if (preview) "/rpc?preview=1" else "/rpc", body)
+        val text = if (memory) "" else execute(request)
         val perfFetched = if (ChatPerf.on) System.nanoTime() else 0L
-        val o = CodexJson.parseToJsonElement(text).obj() ?: error("bad answer from the server")
-        if (ChatPerf.on) ChatPerf.net("codex $method", text.length.toLong(), (perfFetched - perfStart) / 1_000_000, (System.nanoTime() - perfFetched) / 1_000_000)
+        var size = text.length
+        val o = if (memory) client.memoryPage<JsonObject>(request, CodexJson) { size = it.toInt() }
+            else CodexJson.parseToJsonElement(text).obj() ?: error("bad answer from the server")
+        if (ChatPerf.on) ChatPerf.net("codex $method", size.toLong(), (perfFetched - perfStart) / 1_000_000, (System.nanoTime() - perfFetched) / 1_000_000)
         if (o.bool("success") != true) {
             throw CodexRpcException(
                 o.str("error")?.take(400) ?: "Codex did not answer",
@@ -140,7 +144,7 @@ class CodexBridgeClient(private val bridge: AgyBridgeService = AgyBridgeService.
                 unavailable = o.bool("codex_unavailable") == true
             )
         }
-        (o["result"] ?: JsonNull) to text.length
+        (o["result"] ?: JsonNull) to size
     }
 
     /** Answers a waiting request (approval, question) with [result]. */

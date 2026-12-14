@@ -4,6 +4,7 @@ import android.net.Uri
 import android.webkit.MimeTypeMap
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import ai.antigem.data.http.HttpReason
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.data.remote.AgyBridgeService
 import java.io.ByteArrayInputStream
@@ -84,7 +85,7 @@ internal class DiskSite(htmlPath: String) : BlockSite() {
             val msg = runCatching { org.json.JSONObject(resp.body?.string().orEmpty()).optString("error") }.getOrNull()
             val code = resp.code
             resp.close()
-            return siteError(if (code in 300..399) 502 else code, msg?.ifBlank { null } ?: "Could not load $rel")
+            return siteError(if (code in 300..399 || code !in 100..599) 502 else code, msg?.ifBlank { null } ?: "Could not load $rel")
         }
         val type = resp.header("Content-Type")?.takeIf { !it.startsWith("application/octet-stream") } ?: siteMime(rel)
         val headers = buildMap {
@@ -99,7 +100,7 @@ internal class DiskSite(htmlPath: String) : BlockSite() {
             type.substringBefore(';').trim(),
             charsetOf(type),
             resp.code,
-            resp.message.ifBlank { "OK" },
+            HttpReason.safe(resp.message, resp.code),
             headers,
             body.byteStream()
         )

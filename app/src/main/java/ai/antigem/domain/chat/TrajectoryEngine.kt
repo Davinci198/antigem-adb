@@ -1,5 +1,7 @@
 package ai.antigem.domain.chat
 
+import ai.antigem.data.media.InlineMediaStore
+import ai.antigem.domain.model.ApiCallUsage
 import ai.antigem.domain.model.ArtifactSnapshot
 import ai.antigem.domain.model.ChatAttachment
 import ai.antigem.domain.model.ChoiceQuestionnaire
@@ -42,12 +44,41 @@ import ai.antigem.i18n.L
 class TrajectoryEngine(
     /**
      * Big outputs of finished tool steps become previews on their cards, read whole when a card is opened ([askFullStep]).
-     * Only the chat screen's engine: export, Jarvis, Teams and memory sync read chats with their own engine, whole.
+     * Only the chat screen's engine: export, Jarvis and Teams read chats with their own engine, whole.
      */
     private val toolPreviews: Boolean = false
 ) {
 
     companion object {
+        internal fun extractUserText(userInput: CortexStepUserInput?): String {
+            if (userInput == null) return ""
+            // a prompt with Antigravity slash commands: the hub's own copy of it (user_response) runs the command and the
+            // text together ("/grill-mewhat is this"), so it is shown from its items instead
+            if (userInput.items.any { it.item?.slash_command != null }) return itemsText(userInput.items)
+            val direct = userInput.user_response.takeIf { it.isNotBlank() }
+                ?: userInput.query.takeIf { it.isNotBlank() }
+                ?: ""
+            if (direct.isNotBlank()) return direct
+            return itemsText(userInput.items)
+        }
+
+        /**
+         * What a prompt's items say: its text, with Antigravity slash commands (sent as scope items, see
+         * SlashCommandsCache.leadingCommands) shown as typed, "/compact focus on the API".
+         */
+        private fun itemsText(items: List<exa.language_server_pb.TextOrScopeItem>): String {
+            val out = StringBuilder()
+            var afterCommand = false
+            for (item in items) {
+                val command = item.item?.slash_command?.info?.name?.takeIf { it.isNotBlank() }
+                val part = command?.let { "/$it" } ?: item.text.takeIf { it.isNotBlank() } ?: continue
+                if (out.isNotEmpty()) out.append(if (afterCommand) " " else "\n")
+                out.append(if (afterCommand && command == null) part.trimStart() else part)
+                afterCommand = command != null
+            }
+            return out.toString()
+        }
+
         const val CLIENT_MSG_TAG_PREFIX = "client_msg:"
 
         /** A tool output longer than [PREVIEW_MIN] chars is cut to its first [PREVIEW_HEAD] and last [PREVIEW_TAIL] (as the bridge does for the other agents). */
@@ -163,7 +194,7 @@ class TrajectoryEngine(
     var fullyIdle: Boolean = true
         private set
     /** The trajectory's step count as the daemon last reported it. */
-    var totalStepsLength: Int = 0
+    @Volatile var totalStepsLength: Int = 0
         private set
 
     /** The hub's latest context window reading for the chat (`/context`); null until it sent one. */
@@ -349,6 +380,7 @@ class TrajectoryEngine(
             trajectoryId = ""
             userRespondedStepIndices.clear()
             activeStepsMap.clear()
+            stepBlocksCache = java.util.IdentityHashMap()
             return
         }
         conversationId = newConversationId
@@ -375,9 +407,10 @@ class TrajectoryEngine(
         activeTurnStartStep = 0
         userRespondedStepIndices.clear()
         completedTurns.clear()
+        savedUsage.clear()
+        stepBlocksCache = java.util.IdentityHashMap()
         activeStepsMap.clear()
         pendingUserTurn = null
-        stepBlocksCache = java.util.IdentityHashMap()
         messageCache = java.util.IdentityHashMap()
         firstSeenAt.clear()
         hiddenBelow = 0
@@ -447,7 +480,7 @@ class TrajectoryEngine(
      * Ingests typed protobuf updates directly from Square Wire StreamAgentStateUpdates. The turns are not built here:
      * the caller makes the messages right after ([toChatMessages] builds them), so each frame builds them once.
      */
-    fun ingestAgentStateUpdate(update: AgentStateUpdate) {
+    fun ingestAgentStateUpdate(update: AgentStateUpdate, initialPage: Boolean = false) {
         val convId = update.conversation_id.takeIf { it.isNotBlank() }
         val trajId = update.trajectory_id.takeIf { it.isNotBlank() }
         val status = update.status
@@ -482,7 +515,7 @@ class TrajectoryEngine(
         update.context_window_usage?.let { contextUsage = it }
 
         if (effectiveSteps.isNotEmpty()) {
-            val isInitialFullSync = (effectiveIndices.firstOrNull() == 0) || (completedTurns.isEmpty() && activeStepsMap.isEmpty())
+            val isInitialFullSync = initialPage || (effectiveIndices.firstOrNull() == 0) || (completedTurns.isEmpty() && activeStepsMap.isEmpty())
             effectiveSteps.forEachIndexed { i, st ->
                 val idx = effectiveIndices.getOrNull(i) ?: return@forEachIndexed
                 val done = st.status == CortexStepStatus.CORTEX_STEP_STATUS_DONE
@@ -576,6 +609,7 @@ class TrajectoryEngine(
             isWaiting && !userRespondedStepIndices.contains(stepIdx)
         }
         isWaitingInteraction = hasPendingInteraction
+        if (daemonIdle && !daemonRunning && !hasPendingInteraction) finalizeActiveTurn()
 
         val artifactUpdate = update.artifact_snapshots_update
         if (artifactUpdate != null && artifactUpdate.artifact_snapshots.isNotEmpty()) {
@@ -645,6 +679,8 @@ class TrajectoryEngine(
         }
         val savedPending = pendingUserTurn
         completedTurns.clear()
+        savedUsage.clear()
+        stepBlocksCache = java.util.IdentityHashMap()
         activeStepsMap.clear()
         activeTurnStartStep = 0
         pendingUserTurn = null
@@ -694,7 +730,10 @@ class TrajectoryEngine(
         } else if (currentTurnBlocks.isNotEmpty()) {
             val lastUserStepIdx = if (lastUserStepArrayIndex >= 0) (indices.getOrNull(lastUserStepArrayIndex) ?: lastUserStepArrayIndex) else -1
             val turnId = "${conversationId}_${lastUserStepIdx + 1}"
-            val tokenUsage = computeTokenUsage(currentTurnSteps)
+            for (i in (lastUserStepArrayIndex + 1) until steps.size) {
+                savedUsage[indices.getOrNull(i) ?: i] = usageOf(steps[i])
+            }
+            val tokenUsage = totalUsage(savedUsage.values)
             completedTurns.add(ChatTurn.Assistant(turnId = turnId, blocks = currentTurnBlocks.toList(), isStreaming = false, tokenUsage = tokenUsage, modelId = turnModel(currentTurnSteps), createdAt = turnTime(currentTurnSteps)))
         }
     }
@@ -716,6 +755,7 @@ class TrajectoryEngine(
 
             if (step.type == CortexStepType.CORTEX_STEP_TYPE_USER_INPUT || step.user_input != null) {
                 finalizeActiveTurn()
+                savedUsage.clear()
                 pendingUserTurn = null
 
                 val userTurn = userTurnOf(step, stepIndex)
@@ -811,62 +851,53 @@ class TrajectoryEngine(
         return (duration.seconds * 1000L) + (duration.nanos / 1_000_000L)
     }
 
-    /**
-     * Calculates the aggregated TokenUsage for a set of steps in a turn.
-     * Only considers completed PLANNER_RESPONSE steps with valid modelUsage.
-     */
-    private fun computeTokenUsage(steps: Iterable<Step>): TokenUsage? {
-        val allStepsList = steps.toList()
-        val plannerSteps = allStepsList.filter {
-            it.type == CortexStepType.CORTEX_STEP_TYPE_PLANNER_RESPONSE &&
-            it.status == CortexStepStatus.CORTEX_STEP_STATUS_DONE &&
-            it.metadata?.model_usage != null
+    // Only the most recent reply can resume. Keep counters and timestamps, never the
+    // protobuf or its headers. An update replaces the same step instead of counting it twice.
+    private data class UsagePart(val start: Long?, val end: Long?, val call: ApiCallUsage?, val thinking: Int)
+    private val savedUsage = sortedMapOf<Int, UsagePart>()
+
+    private fun usageOf(step: Step): UsagePart {
+        val m = step.metadata
+        val usage = m?.model_usage?.takeIf {
+            step.type == CortexStepType.CORTEX_STEP_TYPE_PLANNER_RESPONSE && step.status == CortexStepStatus.CORTEX_STEP_STATUS_DONE
         }
-
-        val startTimes = allStepsList.mapNotNull {
-            parseTimestampToMillis(it.metadata?.created_at) ?: parseTimestampToMillis(it.metadata?.started_at)
-        }
-        val endTimes = allStepsList.mapNotNull {
-            parseTimestampToMillis(it.metadata?.completed_at) ?: parseTimestampToMillis(it.metadata?.finished_generating_at)
-        }
-        val durationMs = if (startTimes.isNotEmpty() && endTimes.isNotEmpty()) {
-            val start = startTimes.minOrNull() ?: 0L
-            val end = endTimes.maxOrNull() ?: 0L
-            if (end >= start) end - start else 0L
-        } else 0L
-
-        if (plannerSteps.isEmpty() && durationMs == 0L) return null
-
-        val outputTokens = plannerSteps.sumOf { (it.metadata?.model_usage?.output_tokens ?: 0L).toInt() }
-        val promptTokens = (plannerSteps.lastOrNull()?.metadata?.model_usage?.input_tokens ?: 0L).toInt()
-        val cachedTokens = plannerSteps.sumOf { (it.metadata?.model_usage?.cache_read_tokens ?: 0L).toInt() }
-
-        if (outputTokens == 0 && promptTokens == 0 && cachedTokens == 0 && durationMs == 0L) return null
-
-        return TokenUsage(
-            promptTokens = promptTokens,
-            outputTokens = outputTokens,
-            cachedTokens = cachedTokens,
-            totalTokens = promptTokens + outputTokens,
-            durationMs = durationMs,
-            reasoningTokens = plannerSteps.sumOf { (it.metadata?.model_usage?.thinking_output_tokens ?: 0L).toInt() },
-            // what each model call of the reply used, when it took more than one (a reply that ran tools)
-            apiCalls = plannerSteps.takeIf { it.size > 1 }?.mapNotNull { it.metadata?.model_usage }?.map { u ->
-                ai.antigem.domain.model.ApiCallUsage(
-                    input = u.input_tokens.toInt(),
-                    output = u.output_tokens.toInt(),
-                    cacheRead = u.cache_read_tokens.toInt(),
-                    cacheWrite = u.cache_write_tokens.toInt(),
-                    requestId = u.response_id.takeIf { id -> id.isNotBlank() }
-                )
-            }.orEmpty()
+        return UsagePart(
+            parseTimestampToMillis(m?.created_at ?: m?.started_at),
+            parseTimestampToMillis(m?.completed_at ?: m?.finished_generating_at),
+            usage?.let { ApiCallUsage(it.input_tokens.toInt(), it.output_tokens.toInt(), it.cache_read_tokens.toInt(),
+                it.cache_write_tokens.toInt(), it.response_id.takeIf(String::isNotBlank)) },
+            usage?.thinking_output_tokens?.toInt() ?: 0
         )
+    }
+
+    private fun computeTokenUsage(steps: Iterable<Step>) = totalUsage(steps.map(::usageOf))
+
+    private fun totalUsage(parts: Collection<UsagePart>): TokenUsage? {
+        val calls = parts.mapNotNull { it.call }
+        val start = parts.mapNotNull { it.start }.minOrNull()
+        val end = parts.mapNotNull { it.end }.maxOrNull()
+        val duration = if (end != null && start != null) (end - start).coerceAtLeast(0) else 0L
+        val output = calls.sumOf { it.output }
+        val prompt = calls.lastOrNull()?.input ?: 0
+        val cached = calls.sumOf { it.cacheRead }
+        if (output == 0 && prompt == 0 && cached == 0 && duration == 0L) return null
+        return TokenUsage(promptTokens = prompt, outputTokens = output, cachedTokens = cached,
+            totalTokens = prompt + output, durationMs = duration, reasoningTokens = parts.sumOf { it.thinking },
+            apiCalls = if (calls.size > 1) calls else emptyList())
+    }
+
+    private fun activeUsage(): TokenUsage? {
+        if (savedUsage.isEmpty()) return computeTokenUsage(activeStepsMap.values)
+        val merged = savedUsage.toSortedMap()
+        activeStepsMap.forEach { (i, step) -> merged[i] = usageOf(step) }
+        return totalUsage(merged.values)
     }
 
     /**
      * Moves the active turn into the completed turns cache when the turn finishes.
      */
     private fun finalizeActiveTurn() {
+        if (stepBlocksCache.isNotEmpty()) stepBlocksCache = java.util.IdentityHashMap()
         if (activeStepsMap.isEmpty()) return
 
         val blocks = mutableListOf<TurnBlock>()
@@ -876,11 +907,12 @@ class TrajectoryEngine(
 
         if (blocks.isNotEmpty()) {
             val turnId = "${conversationId}_$activeTurnStartStep"
-            val tokenUsage = computeTokenUsage(activeStepsMap.values)
+            activeStepsMap.forEach { (i, step) -> savedUsage[i] = usageOf(step) }
+            val tokenUsage = totalUsage(savedUsage.values)
             val existingIndex = completedTurns.indexOfLast { it is ChatTurn.Assistant && it.turnId == turnId }
             if (existingIndex >= 0) {
                 val existingTurn = completedTurns[existingIndex] as ChatTurn.Assistant
-                val mergedBlocks = (existingTurn.blocks.filterNot { eb -> blocks.any { it.stepIndex == eb.stepIndex } } + blocks)
+                val mergedBlocks = (existingTurn.blocks.filterNot { it.stepIndex in activeStepsMap } + blocks)
                     .sortedBy { it.stepIndex }
                 completedTurns[existingIndex] = existingTurn.copy(blocks = mergedBlocks, isStreaming = false, tokenUsage = tokenUsage ?: existingTurn.tokenUsage, modelId = turnModel(activeStepsMap.values) ?: existingTurn.modelId, createdAt = existingTurn.createdAt ?: turnTime(activeStepsMap.toSortedMap().values))
             } else {
@@ -1016,21 +1048,21 @@ class TrajectoryEngine(
 
         val finalBlocks = if (existingAssistantIdx >= 0) {
             val existingTurn = baseTurns[existingAssistantIdx] as ChatTurn.Assistant
-            (existingTurn.blocks.filterNot { eb -> activeBlocks.any { it.stepIndex == eb.stepIndex } } + activeBlocks)
+            (existingTurn.blocks.filterNot { it.stepIndex in activeStepsMap } + activeBlocks)
                 .sortedBy { it.stepIndex }
         } else {
             activeBlocks.toList()
         }
 
-        val activeTokenUsage = computeTokenUsage(activeStepsMap.values)
+        val previous = baseTurns.getOrNull(existingAssistantIdx) as? ChatTurn.Assistant
         return if (finalBlocks.isNotEmpty() || (isRunning && !isWaitingInteraction)) {
             val activeTurn = ChatTurn.Assistant(
                 turnId = turnId,
                 blocks = finalBlocks,
                 isStreaming = isRunning && !isWaitingInteraction,
-                tokenUsage = activeTokenUsage,
-                modelId = turnModel(activeStepsMap.values),
-                createdAt = turnTime(activeStepsMap.toSortedMap().values)
+                tokenUsage = activeUsage() ?: previous?.tokenUsage,
+                modelId = turnModel(activeStepsMap.values) ?: previous?.modelId,
+                createdAt = previous?.createdAt ?: turnTime(activeStepsMap.toSortedMap().values)
             )
             if (existingAssistantIdx >= 0) {
                 baseTurns.toMutableList().apply {
@@ -1215,6 +1247,7 @@ class TrajectoryEngine(
                                 command = block.title.ifBlank { L.chat.trajectoryEngine.systemNotification },
                                 status = "SUCCESS",
                                 output = block.content,
+                                detailPending = detailState(block.stepIndex) == 0 && slimStepKeys.containsKey(block.stepIndex),
                                 // a notice is no command: no "exit 0" badge
                                 exitCode = null,
                                 stepIndex = block.stepIndex,
@@ -1343,14 +1376,19 @@ class TrajectoryEngine(
      * (the card then shows the whole text of the stream's copy).
      */
     private fun previewLongOutputs(step: Step, stepIndex: Int, from: Int, blocks: MutableList<TurnBlock>) {
-        if (step.status !in FINISHED_STEP) return
+        if (step.status !in FINISHED_STEP && step.system_message == null) return
         val key = stepKey(step)
         if (noDetailSteps[stepIndex] == key) return
         var cut = false
         for (i in from until blocks.size) {
-            val b = blocks[i] as? TurnBlock.Tool ?: continue
-            val shown = outputPreview(b.toolCall) ?: continue
-            blocks[i] = b.copy(toolCall = b.toolCall.copy(output = shown, detailPending = true))
+            when (val b = blocks[i]) {
+                is TurnBlock.Tool -> {
+                    val shown = outputPreview(b.toolCall) ?: continue
+                    blocks[i] = b.copy(toolCall = b.toolCall.copy(output = shown, detailPending = true))
+                }
+                is TurnBlock.SystemNotice -> blocks[i] = b.copy(content = textPreview(b.content) ?: continue)
+                else -> continue
+            }
             cut = true
         }
         if (cut && slimStepKeys.put(stepIndex, key).let { it != null && it != key }) fullStepsAsked.remove(stepIndex)
@@ -1364,12 +1402,17 @@ class TrajectoryEngine(
     private fun outputPreview(tc: ToolCall): String? {
         val s = tc.output
         if (s.length <= PREVIEW_MIN || tc.questionnaire != null || s.startsWith("data:") || s.startsWith("file://")) return null
+        return textPreview(s, tc.firstLine != null)
+    }
+
+    private fun textPreview(s: String, numbered: Boolean = false): String? {
+        if (s.length <= PREVIEW_MIN) return null
         var head = PREVIEW_HEAD
         val nl = s.lastIndexOf('\n', head - 1)
         if (nl >= head - 512) head = nl + 1
         if (Character.isLowSurrogate(s[head])) head--
         // a read file's lines are numbered from the card's first line: only its start is kept, so the numbers stay right
-        if (tc.firstLine != null) {
+        if (numbered) {
             return s.substring(0, head) + "\n" + L.chat.trajectoryEngine.outputCutMore(ai.antigem.data.files.FileKinds.formatSize((s.length - head).toLong()))
         }
         var tail = s.length - PREVIEW_TAIL
@@ -1434,14 +1477,15 @@ class TrajectoryEngine(
             val isBackgroundStopNotice = msgText.contains("subagents and background tasks have been stopped", ignoreCase = true) ||
                     msgText.contains("server restart", ignoreCase = true) ||
                     msgText.contains("stopped due to server restart", ignoreCase = true)
+            val taskText = if (toolPreviews) textPreview(msgText) ?: msgText else msgText
             // a subagent's reply: also shown on the subagent card that started it
             if (otherChat != null && !isBackgroundStopNotice && msgText.isNotBlank()) {
-                if (taskResults.put("chat:$otherChat", msgText) != msgText) taskResultsVersion++
+                if (taskResults.put("chat:$otherChat", taskText) != taskText) taskResultsVersion++
             }
             // a background task's result: also shown on the card of the command that started it
             if (!isBackgroundStopNotice && msgText.isNotBlank()) {
                 sender?.let { TASK_ID.find(it)?.value }?.let { id ->
-                    if (taskResults.put(id, msgText) != msgText) taskResultsVersion++
+                    if (taskResults.put(id, taskText) != taskText) taskResultsVersion++
                 }
             }
 
@@ -1909,13 +1953,13 @@ class TrajectoryEngine(
                     }
                     imageBase64.isNotBlank() -> {
                         val mime = genImg?.generated_image?.mime_type?.takeIf { it.isNotBlank() } ?: "image/png"
-                        ai.antigem.data.media.InlineMediaStore.storedDataUri("data:$mime;base64,$imageBase64")
+                        InlineMediaStore.fileFor(imageBase64, mime)?.let { "file://$it" } ?: "data:$mime;base64,$imageBase64"
                     }
                     genImg?.generated_media?.uri?.isNotBlank() == true -> {
-                        genImg.generated_media.uri
+                        InlineMediaStore.storedDataUri(genImg.generated_media.uri)
                     }
                     genImg?.generated_image?.uri?.isNotBlank() == true -> {
-                        genImg.generated_image.uri
+                        InlineMediaStore.storedDataUri(genImg.generated_image.uri)
                     }
                     else -> ""
                 }
@@ -2126,7 +2170,7 @@ class TrajectoryEngine(
 
         val list = mutableListOf<ChatAttachment>()
         media.forEachIndexed { i, m ->
-            val path = m.uri.removePrefix("file://")
+            val path = InlineMediaStore.storedDataUri(m.uri).removePrefix("file://")
             val isImage = m.mime_type.startsWith("image/") || (m.mime_type.isBlank() && path.matches(IMAGE_PATH))
             val hasData = m.inline_data.size > 0
             if (!isImage || (!hasData && path.isBlank())) return@forEachIndexed
@@ -2145,7 +2189,7 @@ class TrajectoryEngine(
             )
         }
         imageData.forEachIndexed { i, d ->
-            val path = d.uri.removePrefix("file://")
+            val path = InlineMediaStore.storedDataUri(d.uri).removePrefix("file://")
             if (d.base64_data.isBlank() && path.isBlank()) return@forEachIndexed
             list += ChatAttachment(
                 id = "tool_${stepIndex}_img_$i",
@@ -2201,44 +2245,18 @@ class TrajectoryEngine(
         )
     }
 
-    private fun extractUserText(userInput: CortexStepUserInput?): String {
-        if (userInput == null) return ""
-        // a prompt with Antigravity slash commands: the hub's own copy of it (user_response) runs the command and the
-        // text together ("/grill-mewhat is this"), so it is shown from its items instead
-        if (userInput.items.any { it.item?.slash_command != null }) return itemsText(userInput.items)
-        val direct = userInput.user_response.takeIf { it.isNotBlank() }
-            ?: userInput.query.takeIf { it.isNotBlank() }
-            ?: ""
-        if (direct.isNotBlank()) return direct
-        return itemsText(userInput.items)
-    }
-
-    /**
-     * What a prompt's items say: its text, with Antigravity slash commands (sent as scope items, see
-     * SlashCommandsCache.leadingCommands) shown as typed, "/compact focus on the API".
-     */
-    private fun itemsText(items: List<exa.language_server_pb.TextOrScopeItem>): String {
-        val out = StringBuilder()
-        var afterCommand = false
-        for (item in items) {
-            val command = item.item?.slash_command?.info?.name?.takeIf { it.isNotBlank() }
-            val part = command?.let { "/$it" } ?: item.text.takeIf { it.isNotBlank() } ?: continue
-            if (out.isNotEmpty()) out.append(if (afterCommand) " " else "\n")
-            out.append(if (afterCommand && command == null) part.trimStart() else part)
-            afterCommand = command != null
-        }
-        return out.toString()
-    }
-
     private fun extractUserAttachments(userInput: CortexStepUserInput?, stepIndex: Int): List<ChatAttachment> {
         if (userInput == null) return emptyList()
         val list = mutableListOf<ChatAttachment>()
 
         userInput.media.forEachIndexed { idx, media ->
-            val resolvedMime = media.mime_type
-            val cleanUri = (media.uri).removePrefix("file://")
-            val base64Data = if (media.inline_data.size > 0) media.inline_data.base64() else ""
-            if (resolvedMime.isBlank() && cleanUri.isBlank() && base64Data.isBlank()) {
+            val resolvedMime = media.mime_type.ifBlank {
+                if (media.uri.startsWith("data:")) media.uri.take(128).substringAfter("data:").substringBefore(';') else ""
+            }
+            val stored = if (media.inline_data.size > 0) InlineMediaStore.fileForBytes(media.inline_data.toByteArray(), resolvedMime) else null
+            val uri = if (stored != null && media.uri.startsWith("data:")) "file://$stored" else InlineMediaStore.storedDataUri(media.uri)
+            val cleanUri = uri.removePrefix("file://")
+            if (resolvedMime.isBlank() && cleanUri.isBlank() && media.inline_data.size == 0) {
                 return@forEachIndexed
             }
             val isAud = resolvedMime.startsWith("audio/") || cleanUri.endsWith(".m4a", true) || cleanUri.endsWith(".mp3", true) || cleanUri.endsWith(".wav", true) || cleanUri.endsWith(".ogg", true)
@@ -2264,13 +2282,15 @@ class TrajectoryEngine(
                     isAudio = isAud,
                     durationSeconds = dur,
                     mimeType = resolvedMime.ifBlank { if (isAud) "audio/mp4" else if (isImg) "image/jpeg" else "" },
-                    base64 = if (base64Data.isNotBlank()) base64Data else null
+                    localUri = stored?.let { "file://$it" } ?: uri.takeIf { media.uri.startsWith("data:") },
+                    base64 = if (stored == null && media.inline_data.size > 0) media.inline_data.base64() else null
                 )
             )
         }
 
         userInput.images.forEachIndexed { idx, img ->
-            val cleanUri = (img.uri).removePrefix("file://")
+            val uri = InlineMediaStore.storedDataUri(img.uri)
+            val cleanUri = uri.removePrefix("file://")
             val base64Data = img.base64_data
             if (cleanUri.isNotBlank() || base64Data.isNotBlank()) {
                 val mime = img.mime_type.takeIf { it.isNotBlank() } ?: "image/jpeg"
@@ -2283,7 +2303,8 @@ class TrajectoryEngine(
                         isAudio = false,
                         durationSeconds = 0,
                         mimeType = mime,
-                        base64 = if (base64Data.isNotBlank()) base64Data else null
+                        localUri = uri.takeIf { img.uri.startsWith("data:") },
+                        base64 = base64Data.takeIf { it.isNotBlank() && !img.uri.startsWith("data:") }
                     )
                 )
             }
@@ -2311,7 +2332,7 @@ class TrajectoryEngine(
             }
             return L.chat.trajectoryEngine.systemNotification
         }
-        val firstLine = clean.lines().firstOrNull()?.trim() ?: ""
+        val firstLine = clean.lineSequence().firstOrNull()?.trim() ?: ""
         if (firstLine.contains(":") && firstLine.indexOf(":") in 3..40) {
             val candidate = firstLine.substringBefore(":").trim()
             if (!candidate.contains("\n") && candidate.length <= 40) {

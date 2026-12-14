@@ -413,7 +413,7 @@ fun MemberPickDialog(members: List<Member>, onDismiss: () -> Unit, onPick: (Memb
                         Spacer(Modifier.width(12.dp))
                         Column {
                             Text(m.name, style = MaterialTheme.typography.titleSmall)
-                            Text(listOf(m.role, MemberHealth.agentName(m.agentKind)).filter { it.isNotBlank() }.joinToString(" · "),
+                            if (m.role.isNotBlank()) Text(m.role,
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }

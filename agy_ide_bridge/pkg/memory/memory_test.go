@@ -390,3 +390,112 @@ func TestHistoryNotesShowUndo(t *testing.T) {
 		t.Fatalf("new rules missing:\n%s", text)
 	}
 }
+
+func TestHistoryIncrementalSync(t *testing.T) {
+	m, project := setup(t)
+	req := SyncRequest{ChatID: "append-me", Agent: "agy", Project: project, History: true, Title: "Answers"}
+	sync := func(tail, needFull bool, turns ...Turn) {
+		t.Helper()
+		req.Turns, req.tail = turns, tail
+		if result, err := m.Sync(req); err != nil || result.NeedFull != needFull {
+			t.Fatalf("tail=%v: %+v %v", tail, result, err)
+		}
+	}
+	q1 := Turn{ID: "1", Role: "user", Text: "again"}
+	q2 := Turn{ID: "2", Role: "user", Text: "again"}
+	q3 := Turn{ID: "3", Role: "user", Text: "again"}
+	a := Turn{Role: "assistant", Text: "done"}
+	sync(true, true, q1, a)
+	if len(m.HistoryList()) != 0 {
+		t.Fatal("unverified window saved")
+	}
+	sync(false, false, q1, a)
+	file := m.HistoryList()[0].Path
+	first, _ := os.Stat(file)
+	sync(true, true, q2, a) // same text, different id
+	sync(true, false, q1, a, q2, a)
+	sync(true, false, q1, a, q2, a) // replay
+	sync(false, false, q1, a, q2, a, q3, a)
+	last, _ := os.Stat(file)
+	if !os.SameFile(first, last) || strings.Count(read(t, file), "## Assistant") != 3 {
+		t.Fatal("replaced or duplicated")
+	}
+	// Persisted anchor is usable after a process restart.
+	m.st = nil
+	sync(true, false, q3, a)
+	wrong := Turn{Role: "assistant", Text: "changed"}
+	sync(true, true, q3, wrong)
+	if strings.Contains(read(t, file), "changed") {
+		t.Fatal("mismatching reply appended")
+	}
+	sync(false, false, q1, wrong)
+	if got := read(t, file); !strings.Contains(got, "changed") || strings.Contains(got, "done") {
+		t.Fatal(got)
+	}
+	if _, err := m.HistorySave(req.ChatID, "# My edited notes"); err != nil {
+		t.Fatal(err)
+	}
+	sync(true, false, q1, wrong, q2, a)
+	if got := read(t, file); !strings.HasPrefix(got, "# My edited notes") || strings.Contains(got, "changed") || strings.Count(got, "done") != 1 {
+		t.Fatal(got)
+	}
+	if err := m.DeleteHistory(req.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	sync(true, false, q2, a, q3, a)
+	if exists(file) {
+		t.Fatal("deleted history restored")
+	}
+}
+
+func TestSyncTailRouteCannotReplaceHistory(t *testing.T) {
+	m, _ := setup(t)
+	_, err := m.Sync(SyncRequest{ChatID: "chat", History: true, Turns: []Turn{{Role: "user", Text: "original"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/memory/sync-tail",
+		strings.NewReader(`{"history":true,"chat_id":"chat","turns":[{"role":"assistant","text":"partial"}]}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"need_full":true`) {
+		t.Fatal(rec.Body.String())
+	}
+	_, text, err := m.HistoryGet("chat")
+	if err != nil || !strings.Contains(text, "original") || strings.Contains(text, "partial") {
+		t.Fatal(text, err)
+	}
+}
+
+func TestEditedHistoryRecoversInterruptedAppend(t *testing.T) {
+	m, project := setup(t)
+	req := SyncRequest{Agent: "codex", ChatID: "edited", Project: project, History: true, Turns: []Turn{
+		{ID: "prompt", Role: "user", Text: "Original"},
+		{Role: "assistant", Text: "Answer"},
+	}}
+	if _, err := m.Sync(req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.HistorySave(req.ChatID, "# Notes\nDo not lose this"); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t, m.statePath)
+	req.Turns = append(req.Turns, Turn{ID: "second", Role: "user", Text: "Next"})
+	if _, err := m.Sync(req); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(m.statePath, []byte(before)); err != nil {
+		t.Fatal(err)
+	}
+	m.st = nil
+	if _, err := m.Sync(req); err != nil {
+		t.Fatal(err)
+	}
+	req.Project = project + "/other"
+	if _, err := m.Sync(req); err != nil {
+		t.Fatal(err)
+	}
+	chat, body, err := m.HistoryGet(req.ChatID)
+	if err != nil || !chat.Edited || !strings.Contains(body, "Do not lose this") || strings.Count(body, "Next") != 1 {
+		t.Fatal(body, err)
+	}
+}

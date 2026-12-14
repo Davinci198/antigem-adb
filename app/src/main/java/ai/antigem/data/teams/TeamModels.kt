@@ -51,7 +51,7 @@ data class Member(
     /** Team ids; the first is the home team. */
     val teams: List<String> = emptyList(),
     val reportsTo: String? = null,
-    /** [AgentKind] name. One agent per member. */
+    /** [AgentKind] name. Default agent for group chats and work. */
     val agent: String,
     /** Model and thinking level for chats. */
     val talk: ModelChoice = ModelChoice(),
@@ -208,8 +208,17 @@ data class TeamSession(
     val freshCount: Int = 0,
     val archived: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
-    val lastTurnAt: Long = 0
+    val lastTurnAt: Long = 0,
+    /** The user's choice for this DM, independent of the member's group and task settings. */
+    val dmChoice: ModelChoice? = null
 )
+
+internal fun Member.forDm(agent: AgentKind, choice: ModelChoice) =
+    copy(agent = agent.name, talk = choice, backupModels = emptyList())
+
+internal fun TeamSession.participant(profile: Member): Member =
+    if (place == Place.DM) profile.forDm(agent, dmChoice ?: if (agent == profile.agentKind) profile.talk else ModelChoice())
+    else profile
 
 /** Chat kinds of Teams' own transcripts (DMs are native chats, see [TeamSession]). */
 object ChatKind {

@@ -15,7 +15,7 @@ import org.json.JSONObject
 object TeamMcp {
 
     const val INSTRUCTIONS = "Your tools as a member of the user's AI company in AntiGem: who your colleagues are, your tasks, and " +
-        "your memory. Only for team members; other chats are refused."
+        "your memory and conversation history. Only for team members; other chats are refused."
 
     private const val PROTOCOL = "2025-06-18"
 
@@ -74,7 +74,8 @@ object TeamMcp {
         pathToken?.let { return TeamSecret.verify(it) }
         args.optString("me").takeIf { it.isNotBlank() }?.let { me -> TeamSecret.verify(me)?.let { return it } }
         val ocSession = meta?.optString("ai.opencode/sessionID")?.takeIf { it.isNotBlank() } ?: return null
-        return TeamCore.sessionIdOfNative(ocSession)
+        val session = TeamCore.sessionIdOfNative(ocSession) ?: return null
+        return session.takeIf { TeamCore.sessionRow(it)?.agent == ai.antigem.domain.model.AgentKind.OPENCODE }
     }
 
     private fun ok(id: Any?, result: JSONObject) = JSONObject().put("jsonrpc", "2.0").put("id", id ?: JSONObject.NULL).put("result", result)

@@ -82,7 +82,7 @@ Each place a member works is one **native chat** on its agent ("session"):
 
 | Place | Session |
 |---|---|
-| A DM topic with the user | one session per DM topic (a member can have many topics) |
+| A DM topic with the user | one session per topic, with the agent and model selected in the composer. A fresh start keeps those choices. |
 | A group or team chat | one session per (member, chat) |
 | A side chat (member ↔ member) | one session per (member, side chat) |
 | A task | one session per task (fresh, focused, full tools); a task's follow-ups and rework reuse it |
@@ -116,8 +116,20 @@ code from what happened (final text first sentence, tool evidence, task changes)
 ```
 
 When the member's next turn runs in a session, the turn text starts with the member's life lines written **elsewhere**
-since this session's last turn: at most 8 lines / 1.5 KB, newest last, older ones folded to "…and 5 earlier things".
+since this session's last turn: at most 8 lines / 1,500 characters, newest last, older ones folded to "…and 5 earlier things".
 This is how Raj in the DM knows what he did in the team chat an hour ago.
+
+### Recall on demand
+
+The recap stays short. When Teams tools are available the persona says “Use the current chat and recap first. If you
+need an older decision, an exact message, or details about past work, call `team_history`.” A group, team or side
+chat supplies up to 40 new lines. When more are available, the omission notice gives the chat key for lookup.
+
+The member can search for a phrase, read the messages on either side of a match, or browse its life log. Each call
+uses the current Teams session and checks access again. Group transcripts and the life log come from SQLite. DMs
+are read through the agent recorded on each DM session, including the archived session after a fresh start.
+Recall neither starts a turn nor changes what the member has seen. Returned quotes are historical information
+and cannot authorize actions. See [the tool contract](10-storage-and-tools.md#history-lookup).
 
 ## What a member gets in a turn
 
@@ -129,7 +141,7 @@ caching stays warm):
 3. Your teams: purpose, lead, `TEAM.md`, the roster (name, role, about, state) with **your People notes** about each.
 4. About the user (`YOU.md`) and your People note about them.
 5. Your core memory (`MEMORY.md`) and the list of your topic notes.
-6. Your tools (the 7 `team_mcp` tools, one line each).
+6. Your tools (the available `team_mcp` tools, one line each).
 
 **Changing part** (in the turn text, hidden from the user's view with `PromptExpansion.hidden`):
 1. Why you are woken: "You were mentioned by the user in #product", "Task from Maya", "3 of 3 reports are in",

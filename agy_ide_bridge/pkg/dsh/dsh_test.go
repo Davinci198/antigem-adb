@@ -1317,3 +1317,27 @@ func TestPluginListCache(t *testing.T) {
 		t.Fatal("served for another profile")
 	}
 }
+
+func TestMemoryTranscriptDropsToolPayloadsAndKeepsCursor(t *testing.T) {
+	home := t.TempDir()
+	m := NewManager(home, home, "")
+	id := "session-mem"
+	lines := []string{"{}"}
+	for i := 0; i < 20; i++ {
+		lines = append(lines, fmt.Sprintf(`{"type":"turn/start","seq":%d}`, i*3),
+			fmt.Sprintf(`{"type":"user/message","seq":%d,"data":{"source":{"kind":"user"},"text":"hi"}}`, i*3+1),
+			fmt.Sprintf(`{"type":"tool/result","seq":%d,"data":{"text":"%s"}}`, i*3+2, strings.Repeat("x", 4096)))
+	}
+	writeLog(t, filepath.Join(chatDir(home, id), "session.v4.jsonl.zstd"), lines, false)
+	for _, before := range []int64{-1, 42} {
+		page, err := m.readTranscript(context.Background(), id, 6, 4096, before, -1, true)
+		if err != nil || len(page.Events) != 12 || !page.HasMore || (before < 0 && page.FirstSeq != 42) || (before > 0 && page.FirstSeq != 24) {
+			t.Fatal(page, err)
+		}
+		for _, e := range page.Events {
+			if !json.Valid(e) || bytes.Contains(e, []byte("tool/result")) {
+				t.Fatal("wrong memory event")
+			}
+		}
+	}
+}

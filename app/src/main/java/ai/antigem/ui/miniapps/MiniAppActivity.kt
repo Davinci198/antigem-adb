@@ -505,6 +505,7 @@ open class MiniAppActivity : SafeComponentActivity(), MiniAppHost {
         LaunchedEffect(ThemeManager.lightId, ThemeManager.darkId, ThemeManager.customThemes) {
             backgroundColor = themeColor("background"); applySystemBars(); page.pushTheme()
         }
+        ai.antigem.i18n.ProvideAppLanguageDirection {
         MaterialTheme(colorScheme = scheme, typography = ai.antigem.theme.Typography) {
             Box(Modifier.fillMaxSize().background(Color(backgroundColor))) {
                 AndroidView(factory = { page.webView.also { (it.parent as? ViewGroup)?.removeView(it) } }, modifier = Modifier.fillMaxSize())
@@ -539,6 +540,7 @@ open class MiniAppActivity : SafeComponentActivity(), MiniAppHost {
                     )
                 }
             }
+        }
         }
     }
 

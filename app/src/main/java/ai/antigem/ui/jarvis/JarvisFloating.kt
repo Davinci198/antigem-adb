@@ -267,7 +267,9 @@ object JarvisFloating : LifecycleOwner, SavedStateRegistryOwner, OnBackPressedDi
         root.setViewTreeSavedStateRegistryOwner(this)
         root.setViewTreeOnBackPressedDispatcherOwner(this)
         root.addView(
-            ComposeView(root.context).apply { setContent(content) },
+            ComposeView(root.context).apply {
+                setContent { ai.antigem.i18n.ProvideAppLanguageDirection(content) }
+            },
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         return root

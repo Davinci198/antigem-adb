@@ -229,9 +229,10 @@ class AgyHubClient {
         cascadeId: String,
         hubUrl: String = AuthPreferences.currentHubUrl,
         stepsPage: exa.language_server_pb.Slice? = null,
-        disableRehydration: Boolean = false
+        disableRehydration: Boolean = false,
+        executorPage: exa.language_server_pb.Slice? = null
     ): Flow<exa.language_server_pb.StreamAgentStateUpdatesResponse> =
-        chatService.streamAgentStateUpdates(cascadeId, hubUrl, stepsPage, disableRehydration)
+        chatService.streamAgentStateUpdates(cascadeId, hubUrl, stepsPage, disableRehydration, executorPage)
 
 
     suspend fun cancelCascadeInvocation(

@@ -171,35 +171,37 @@ object AgyVoiceBubble : LifecycleOwner, SavedStateRegistryOwner {
             setViewTreeLifecycleOwner(this@AgyVoiceBubble)
             setViewTreeSavedStateRegistryOwner(this@AgyVoiceBubble)
             setContent {
-                val open by expanded.collectAsState()
-                val vm = remember { ChatViewModelHolder.peek() }
-                val running by (vm?.isCurrentChatActivelyRunning ?: notRunning).collectAsState()
-                val chat by (vm?.currentConversation ?: noChat).collectAsState()
-                val st by AgyVoiceCall.state.collectAsState()
-                if (open) {
-                    AgyVoiceFloatingPanel(
-                        agentWorking = running && chat?.id == st.conversationId,
-                        onMinimize = { setExpanded(false) },
-                        onHide = {
-                            hiddenByUser = true
-                            scope.launch { hide() }
-                        },
-                        onOpenApp = { openApp() },
-                        onRetry = {
-                            openPanelForNextCall()
-                            AgyVoiceCall.retry(a)
-                        }
-                    )
-                } else {
-                    AgyVoiceFloatingCircle(
-                        onTap = { setExpanded(true) },
-                        onDrag = { dx, dy -> moveBy(dx, dy) },
-                        onDragEnd = { dock() },
-                        onSize = {
-                            circleSize = it
-                            placeCircle()
-                        }
-                    )
+                ai.antigem.i18n.ProvideAppLanguageDirection {
+                    val open by expanded.collectAsState()
+                    val vm = remember { ChatViewModelHolder.peek() }
+                    val running by (vm?.isCurrentChatActivelyRunning ?: notRunning).collectAsState()
+                    val chat by (vm?.currentConversation ?: noChat).collectAsState()
+                    val st by AgyVoiceCall.state.collectAsState()
+                    if (open) {
+                        AgyVoiceFloatingPanel(
+                            agentWorking = running && chat?.id == st.conversationId,
+                            onMinimize = { setExpanded(false) },
+                            onHide = {
+                                hiddenByUser = true
+                                scope.launch { hide() }
+                            },
+                            onOpenApp = { openApp() },
+                            onRetry = {
+                                openPanelForNextCall()
+                                AgyVoiceCall.retry(a)
+                            }
+                        )
+                    } else {
+                        AgyVoiceFloatingCircle(
+                            onTap = { setExpanded(true) },
+                            onDrag = { dx, dy -> moveBy(dx, dy) },
+                            onDragEnd = { dock() },
+                            onSize = {
+                                circleSize = it
+                                placeCircle()
+                            }
+                        )
+                    }
                 }
             }
         }

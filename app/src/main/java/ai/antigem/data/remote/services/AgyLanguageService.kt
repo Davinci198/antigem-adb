@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flowOn
 import java.io.IOException
 
@@ -149,6 +150,6 @@ fun <Req : Any, Resp : Any> GrpcStreamingCall<Req, Resp>.asFlowSafely(
         requestChannel.close()
         cancel()
     }
-}.flowOn(Dispatchers.IO)
+}.buffer(1).flowOn(Dispatchers.IO)
 
 

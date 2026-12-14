@@ -33,10 +33,10 @@ Markdown go through one helper (temp file + rename) and are journaled in `growth
 | `chats` | id, kind (dm/group/team/side), title, memberIds, hostId, teamId, mutedUntil, notifyMode, createdAt |
 | `lines` | seq, chatId, speaker, text, replyTo, mentions, digest, taskRef, reactions, level, createdAt |
 | `letters` | id, to, kind, chatId, taskId, from, text, refs, priority, rootId, createdAt, deliveredAt, settledAt |
-| `sessions` | id, memberId, agent, nativeChatId, place, chatId, taskId, lastLineSeq, lastLifeSeq, setupHash, contextTokens, freshFrom, freshCount, archived, createdAt, lastTurnAt |
+| `sessions` | id, memberId, agent, nativeChatId, dmModel?, dmEffort?, place, chatId, taskId, lastLineSeq, lastLifeSeq, setupHash, contextTokens, freshFrom, freshCount, archived, createdAt, lastTurnAt |
 | `turns` | id, sessionId, memberId, startedAt, endedAt, outcome, finalText, evidence (json), usage (json) |
 | `tasks` | 04-tasks.md § Task fields |
-| `life` | seq, memberId, at, place, text |
+| `life` | seq, memberId, at, place, text, sessionId? |
 | `signals` | id, kind, memberId, otherId, taskId, lineSeq, data, at |
 | `growth` | id, memberId, file, op, before, after, because, at, undoneAt |
 | `needs` | id, kind (approval/question/cant_work/proposal/budget/failure), memberId, taskId, chatId, payload, level, createdAt, resolvedAt |
@@ -47,7 +47,7 @@ Markdown go through one helper (temp file + rename) and are journaled in `growth
 
 Schema versioned in `company.json`; migrations are code, tested offline.
 
-## `team_mcp`: the 7 tools
+## Member tools on `team_mcp`
 
 Served by the app's local MCP server (`AndroidLocalBridgeServer`) as `McpEndpoint.TEAM`, name `team_mcp`, path
 `/team/s/<sessionId>.<mac>` (02-runtime.md § Engine adapters). For global entries (Antigravity, dsh) the path is `/team`
@@ -62,12 +62,37 @@ stay warm; refusals come at call time.
 | Tool | Params | Does |
 |---|---|---|
 | `team_info` | `about?` (member, team, "me", "tasks") | Roster (name, role, about, state, your People note, stats), teams, your open tasks; or details of one member/team/task |
+| `team_history` | `action`, `query?`, `chat?`, `from?`, `to?`, `cursor?`, `limit?`, `ref?`, `radius?`, `offset?` | Read earlier messages, surrounding context or your own life log. |
 | `team_message` | `to` (member, team, "you", chat id), `text`, `chat?` | Writes to a colleague (side chat), a team (its lead), the user (rules in 03 § Members writing to the user), or posts in a chat you are in. Replies come back as your next turn in the place you asked from |
 | `team_task` | `action`: create / update / finish / ask / answer / block / reassign / cancel / list; `to`, `title`, `brief`, `done_when`, `needs`, `reviewer`, `id`, `summary`, `artifacts`, `question`, `options` | Everything about tasks (04-tasks.md) |
 | `team_ask` | `question`, `options?`, `why` | A question card for the user (Needs you). Leads, members the user asked directly, and DMs only; others are told to ask their lead |
 | `team_note` | `about` ("me", "lesson", "you", "team", a member name, a topic), `text`, `action?` (add / forget / search) | Memory, Self lessons, People notes, YOU.md lines, a lead's team rule suggestion (the user accepts); every write journaled with Undo; search returns matching notes |
 | `team_later` | `when` ("in 2h", "friday 9:00", "every weekday 9:00"), `title?`, `instructions`, `post_to?`, `notify_me?` | **Suggests** a routine: a quiet Needs-you item; nothing is scheduled unless the user accepts (04-tasks.md § Recurring) |
 | `team_manage` | `action`: add_member / update_member / create_team / move_member / set_lead / pause_member; fields | Leads (their team) and the Chief (company) only; others get "only leads can". Every change is an Undo card in the chat |
+
+### History lookup
+
+- `{"query":"original index","chat":"Design","from":"2026-11-10"}` searches for a literal phrase, ignoring case.
+  Omit `chat` to include every authorized conversation. Use an exact title or the chat key returned in results.
+  `from` and `to` are inclusive UTC calendar dates in YYYY-MM-DD format. Use `action=browse` without a phrase.
+- `{"action":"life","query":"index"}` searches the caller's activity. Both the phrase and a place-name filter
+  (`chat`) are optional. Results carry a timestamp, place, speaker when applicable and a stable reference.
+- `{"action":"read","ref":"c_example:123","radius":2}` returns the match and up to two messages on each side
+  in chronological order. Use the returned reference verbatim. Radius is 0–4. The surrounding messages can fall
+  outside the search dates or phrase. For a long message repeat the read with the returned `offset`.
+- Search and browse group results by conversation, newest first within each. Request 1–10 hits (default 5).
+  Repeat with the same filters and the supplied `cursor` to continue. A call visits at most six native DMs, so a
+  page may have a continuation even if it has no matches. An unavailable source is reported separately.
+
+The authenticated active session determines the caller. Results are limited to that member's life rows, chats
+where it is on the current roster, and its own DM sessions, including archived topics. References and cursors
+are resolved against that same scope on every request. A native id supplied by the caller cannot select a DM.
+Transcript references use the chat and line sequence. DM references use the Teams session and native message
+identity. Only visible user text and assistant replies are eligible. Hidden prompt blocks, thought text, tool
+outputs and helper sessions are excluded. The tool reads on demand without creating a second transcript store.
+
+Database version 7 adds nullable `dmModel` and `dmEffort` to sessions. The existing `agent` column identifies
+the native backend. A screen DM keeps its own choices when the member's group configuration changes.
 
 ## Code layout (app)
 
@@ -84,7 +109,7 @@ ai.antigem.data.teams/
   health/                  MemberHealth (agent states, models, efforts, quota), backups
   attention/               levels, batching, TeamNotifier (channels, MessagingStyle, actions), TeamPetSignals
   timers/                  routines, WorkManager / AlarmManager glue
-  mcp/TeamMcp.kt           the 7 tools
+  mcp/                     TeamMcp session checks, TeamTools and read-only TeamHistory
   safety/                  broker, outward rules, guards, budgets
 ai.antigem.ui.teams/       TeamsPage, TeamPage, MemberPage, TeamChatScreen, NeedsYouSheet, TaskPage, editors, OfficeStrip
 ```

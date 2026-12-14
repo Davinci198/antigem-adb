@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.claude
 
+import ai.antigem.data.memory.memoryPage
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.data.remote.AgyBridgeService
 import ai.antigem.data.remote.McpDeviceId
@@ -84,16 +85,26 @@ class ClaudeBridgeClient(
      * A chat's transcript. [full]: everything written so far, also while its process is live (for reading a chat
      * without attaching to it); otherwise a live process' part is left to the session's event stream.
      */
-    suspend fun history(sessionId: String, full: Boolean = false, tailBytes: Long = 0, previews: Boolean = false): Result<ClaudeHistoryResponse> {
+    suspend fun history(sessionId: String, full: Boolean = false, tailBytes: Long = 0, previews: Boolean = false, beforeOff: Long = -1): Result<ClaudeHistoryResponse> {
+        if (full && tailBytes > 0 && previews) {
+            val path = subagentParents[sessionId]?.let { parent ->
+                "/sessions/$parent/subagents/${sessionId.removePrefix("agent-")}/history"
+            } ?: "/sessions/$sessionId/history"
+            val query = "?full=1&media=refs&preview=1&tail_bytes=$tailBytes&before_off=$beforeOff"
+            return runCatching { bridge.client.memoryPage(Request.Builder().url(url(path + query)).build(), ClaudeJson) }
+        }
         // a subagent listed by the VS Code bridge: its transcript lives under the chat that ran it
         subagentParents[sessionId]?.let { parent ->
             val agentId = sessionId.removePrefix("agent-")
+            if (tailBytes > 0) return streamed("/sessions/$parent/subagents/$agentId/history?tail_bytes=$tailBytes" +
+                (if (beforeOff >= 0) "&before_off=$beforeOff" else "") + (if (previews) "&preview=1" else ""))
             return get<ClaudeSubagentHistoryResponse>("/sessions/$parent/subagents/$agentId/history")
                 .map { ClaudeHistoryResponse(success = it.success, entries = it.entries, error = it.error) }
         }
         // media=refs: pictures come as files of the chat, not base64 (a bridge without it sends them as before)
         // tailBytes: only the newest whole turns whose lines take about that much (a long chat opens on its newest part)
         return streamed("/sessions/$sessionId/history?media=refs" + (if (full) "&full=1" else "") + (if (tailBytes > 0) "&tail_bytes=$tailBytes" else "") +
+            (if (beforeOff >= 0) "&before_off=$beforeOff" else "") +
             // previews: big tool results cut (read whole with toolResult when a card is opened)
             (if (previews) "&preview=1" else ""))
     }

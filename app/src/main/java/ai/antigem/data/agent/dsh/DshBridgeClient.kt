@@ -1,5 +1,6 @@
 package ai.antigem.data.agent.dsh
 
+import ai.antigem.data.memory.memoryPage
 import ai.antigem.ui.chat.ChatPerf
 import ai.antigem.data.agent.opencode.bool
 import ai.antigem.data.agent.opencode.long
@@ -609,8 +610,9 @@ class DshBridgeClient(private val bridge: AgyBridgeService = AgyBridgeService.in
      * The last [tail] turns ([beforeSeq]: older than that; [maxBytes] > 0: fewer when they are bigger than that, the
      * newest always), events after [afterSeq], or (both 0/-1) the whole chat. A bridge without `max_bytes` ignores it.
      */
-    suspend fun transcript(sessionId: String, tail: Int = 0, beforeSeq: Long = -1, afterSeq: Long = -1, maxBytes: Int = 0, previews: Boolean = false): Result<DshTranscriptPage> = runCatching {
+    suspend fun transcript(sessionId: String, tail: Int = 0, beforeSeq: Long = -1, afterSeq: Long = -1, maxBytes: Int = 0, previews: Boolean = false, memory: Boolean = false): Result<DshTranscriptPage> = runCatching {
         val q = StringBuilder("/transcript?session=").append(enc(sessionId))
+        if (memory) q.append("&memory=1")
         if (afterSeq >= 0) q.append("&after_seq=").append(afterSeq)
         else if (tail > 0) {
             q.append("&tail=").append(tail)
@@ -620,6 +622,11 @@ class DshBridgeClient(private val bridge: AgyBridgeService = AgyBridgeService.in
             if (beforeSeq >= 0) q.append("&before_seq=").append(beforeSeq)
         }
         val perfStart = if (ChatPerf.on) System.nanoTime() else 0L
+        if (memory) {
+            val page = client.memoryPage<TranscriptResponse>(get(q.toString()), DshJson)
+            check(page.success) { page.error ?: "Could not read the chat" }
+            return@runCatching checkNotNull(page.transcript)
+        }
         val text = execute(get(q.toString()))
         val perfFetched = if (ChatPerf.on) System.nanoTime() else 0L
         val r = withContext(Dispatchers.Default) { DshJson.decodeFromString<TranscriptResponse>(text) }

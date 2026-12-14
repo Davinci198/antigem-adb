@@ -26,8 +26,10 @@ class MiniAppInstallActivity : SafeComponentActivity() {
         if (source == null) { finish(); return }
         val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         setContent {
-            MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
-                source?.let { s -> key(s) { PackageInstaller(s) { finish() } } }
+            ai.antigem.i18n.ProvideAppLanguageDirection {
+                MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
+                    source?.let { s -> key(s) { PackageInstaller(s) { finish() } } }
+                }
             }
         }
     }

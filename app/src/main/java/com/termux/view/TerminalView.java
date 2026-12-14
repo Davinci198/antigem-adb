@@ -662,16 +662,23 @@ public final class TerminalView extends View {
      *
      * @param textSize the new font size, in density-independent pixels.
      */
+    private Typeface mTypeface = Typeface.MONOSPACE;
+
     public void setTextSize(int textSize) {
         if (mRenderer != null && mRenderer.mTextSize == textSize) {
             return;
         }
-        mRenderer = new TerminalRenderer(textSize, mRenderer == null ? Typeface.MONOSPACE : mRenderer.mTypeface);
+        mRenderer = new TerminalRenderer(textSize, mRenderer == null ? mTypeface : mRenderer.mTypeface);
         updateSize();
     }
 
     public void setTypeface(Typeface newTypeface) {
-        mRenderer = new TerminalRenderer(mRenderer.mTextSize, newTypeface);
+        Typeface tf = newTypeface != null ? newTypeface : Typeface.MONOSPACE;
+        mTypeface = tf;
+        if (mRenderer == null || mRenderer.mTypeface == tf) {
+            return;
+        }
+        mRenderer = new TerminalRenderer(mRenderer.mTextSize, tf);
         updateSize();
         invalidate();
     }

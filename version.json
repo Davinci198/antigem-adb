@@ -26,18 +26,21 @@
   ],
   "is_critical": false,
   "beta": {
-    "version_code": 167,
-    "version_name": "2.0.9-beta.6",
+    "version_code": 168,
+    "version_name": "2.0.9-beta.7",
     "changelog": [
-      "Redesigned group and team chats. They now appear alongside other conversations in the sidebar, and the sidebar and New Chat offer shortcuts to start a group, message a member, or open Teams Hub",
-      "Changing a team member's model or provider now takes effect on their next reply in an existing chat. Teams overflow menus now open next to their buttons",
-      "Added a draggable button that opens the live Virtual screen preview while the display is running. Minimize the preview to return to the button",
-      "The floating pet now comes back after Android closes AntiGem or you swipe the app out of Recents. With Always enabled, it also returns after a reboot. Choosing Exit hides it until you reopen AntiGem",
-      "Fixed a startup crash and an issue that prevented agents from starting when you opened AntiGem through a floating chat",
-      "Codex and Claude Code now show when a custom API is configured. If your selected model requires sign-in, New Chat offers configured API models and keeps your draft. Codex also shows when you're using an OpenAI API key and offers Switch to ChatGPT in Account & CLI",
-      "OpenCode now loads its models automatically, including when you use another agent by default. Model and provider switches take effect before the next message, including after a rate-limit error",
-      "You can open the model picker and check usage during a reply, then switch models once the reply finishes or you stop it. Fixed idle chats showing a reply in progress after switching conversations in OpenCode, Codex, or DeepSeek Harness",
-      "The token usage pill now has a borderless look and softer colors for input, output, cache hits, cost, and model name"
+      "Fixed crashes that could happen when AntiGem ran out of memory while loading long Antigravity chats, displaying large images or using the browser",
+      "Chats now load smaller image previews in the background so scrolling stays responsive. Antigravity shows previews of long notices and task results and frees memory when a reply finishes",
+      "Your first message and a working indicator now appear while a Teams DM opens. Fixed missing prompts in OpenCode and brief flashes of the previous conversation when starting a new chat",
+      "Queue follow-up messages while any agent is replying. Edit, reorder or remove messages, pause the queue, or send each one manually",
+      "In Settings → Agents → Message queue, choose how long to wait before sending the next message and whether to keep queued messages and attachments after a restart. Restored queues start paused for review",
+      "Teams members can now look up older decisions and exact messages in chats they have access to, including earlier DMs after a fresh start. They can also check their own work history and read the messages around a match",
+      "One-to-one Teams chats now use the agent and model you choose in New Chat. Group chats and tasks keep each member's configured agent and model",
+      "Group chats have more space around the text you type. Picking an @mention now places the cursor after the name and a space",
+      "You can name an OpenCode provider account when connecting it or rename it later in OpenCode settings under Custom providers",
+      "Preview and choose a custom font in Settings → Terminal. The terminal also reads ~/.termux/font.ttf and uses ~/.termux/colors.properties when Use app theme is off",
+      "Agent Memory now skips unchanged history and saves only new exchanges. Fixed duplicate saves and cases where an older copy could overwrite newer messages",
+      "Menus and dialogs now follow the layout direction of your chosen app language even when your phone uses a different direction. Fixed crashes in cloud previews and mini apps in some languages"
     ]
   }
 }

@@ -330,12 +330,13 @@ object MiniAppNet {
                 return error(403, "Blocked")
             }
         }
+        var opened: Response? = null
         return try {
             val b = Request.Builder().url(url).tag(Owner::class.java, Owner(context, app))
             if (system) b.tag(SystemRequest::class.java, SystemRequest)
             request.requestHeaders?.forEach { (k, v) -> if (!k.equals("accept-encoding", true)) runCatching { b.header(k, v) } }
             if (request.requestHeaders?.keys?.none { it.equals("user-agent", true) } != false) b.header("User-Agent", ua(context))
-            val response = (if (system) systemClient(context, app) else client(context, app)).newCall(b.build()).execute()
+            val response = (if (system) systemClient(context, app) else client(context, app)).newCall(b.build()).execute().also { opened = it }
             val type = response.header("Content-Type").orEmpty()
             val mime = type.substringBefore(';').trim().ifBlank { guessMime(url.encodedPath) }
             val charset = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE).find(type)?.groupValues?.get(1)?.trim()
@@ -348,8 +349,10 @@ object MiniAppNet {
             // anything that came through here may be embedded by the app
             headers["Cross-Origin-Resource-Policy"] = "cross-origin"
             val code = response.code.let { if (it in 300..399 || it !in 100..599) 502 else it }
-            WebResourceResponse(mime, charset, code, HttpReason.safe(response.message, code), headers, response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0)))
+            val reason = if (response.code == code) HttpReason.safe(response.message, code) else HttpReason.of(code)
+            WebResourceResponse(mime, charset, code, reason, headers, response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0)))
         } catch (e: Exception) {
+            runCatching { opened?.close() }
             log("Failed to load $raw: ${e.message}")
             error(502, "Network error")
         }

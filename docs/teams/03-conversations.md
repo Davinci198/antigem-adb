@@ -17,13 +17,12 @@ replyTo?, mentions[], digest?, taskRef?, reactions, createdAt`. Members' session
 
 - A member can have **many DM topics** (like separate chats with one colleague): "Reset API", "Weekly plan". The member
   page lists them; **New chat** on the member starts one. All topics are the same person (life log).
-- A DM is a real native chat of the member's agent with the persona block hidden, so everything the app's chat screen
-  does works: tool cards, diffs, approvals, questions, images, files, stop, model chip (the chip changes the member's
-  talk model after a confirm, "for all of Raj's chats?").
+- A DM is a real native chat of the selected agent with the persona block hidden, so everything the app's chat screen
+  does works: tool cards, diffs, approvals, questions, images, files, stop, model chip (the chip changes this DM's model).
 - **Continue with a member anywhere:** the New chat screen lists **Members** next to the agents. Picking Raj starts a
   DM topic; he already knows his tasks, his colleagues and what he did (life log, memory).
 - **Pick a member in an empty chat:** the agent / model chip of an empty new chat has a **Members** section; choosing
-  Raj turns that chat into a DM topic with Raj (his agent, models, persona, memory).
+  Raj keeps the agent and model selected for the draft and adds Raj's persona, memory and Teams tools.
 - **Hand over from a normal chat** (the chat's ⋮ menu):
   - **Continue with a member…**: a new DM topic that starts with a summary of this chat and the same folder (clean,
     cheapest).

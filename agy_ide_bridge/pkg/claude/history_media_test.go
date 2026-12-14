@@ -328,3 +328,32 @@ func TestTrimInlineMediaKeepsTheNewestAndTheUsersFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestSubagentHistoryPages(t *testing.T) {
+	m := &Manager{HomeDir: t.TempDir(), sessions: map[string]*Session{}}
+	sid := "11111111-2222-3333-4444-999999999999"
+	proj := filepath.Join(m.ProjectsDir(), "-home-x")
+	sub := filepath.Join(proj, sid, "subagents")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, sid+".jsonl"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lines := `{"type":"user","uuid":"one","isSidechain":true}
+{"type":"assistant","uuid":"answer1","isSidechain":true}
+{"type":"user","uuid":"two","isSidechain":true}
+{"type":"assistant","uuid":"answer2","isSidechain":true}
+`
+	if err := os.WriteFile(filepath.Join(sub, "agent-abc.jsonl"), []byte(lines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	newest, err := m.subagentPage(sid, "abc", 1, -1)
+	if err != nil || len(newest.lines) != 2 || !newest.hasMore {
+		t.Fatal(newest, err)
+	}
+	older, err := m.subagentPage(sid, "abc", 1, newest.firstOff())
+	if err != nil || len(older.lines) != 2 || older.hasMore || older.firstOff() != 0 {
+		t.Fatal(older, err)
+	}
+}

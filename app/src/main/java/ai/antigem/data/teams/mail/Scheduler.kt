@@ -3,6 +3,8 @@ package ai.antigem.data.teams.mail
 import android.util.Log
 import ai.antigem.data.teams.Letter
 import ai.antigem.data.teams.TeamCore
+import ai.antigem.data.teams.Place
+import ai.antigem.data.teams.participant
 import ai.antigem.data.teams.chats.ChatTurns
 import ai.antigem.data.teams.health.MemberHealth
 import kotlinx.coroutines.Job
@@ -138,10 +140,14 @@ object Scheduler {
             val m = c.member(memberId)
             if (m == null) { c.db.markDelivered(letters.map { it.id }); continue }
             if (c.isPaused(m)) continue
-            if (!MemberHealth.check(c.vm, m).ok) continue
             val lock = c.memberLocks.getOrPut(m.id) { Mutex() }
             if (lock.isLocked) continue // busy in a DM: answers when free
             val first = letters.minWith(compareBy({ it.priority }, { it.createdAt }))
+            // A colleague's reply to a DM uses that topic's agent, even if the group agent is offline.
+            val dm = first.replyToSession?.let(c.db::session)?.takeIf {
+                first.taskId == null && first.chatId == null && it.memberId == m.id && it.place == Place.DM
+            }
+            if (!MemberHealth.check(c.vm, dm?.participant(m) ?: m, dm = dm?.dmChoice != null).ok) continue
             val place = placeOf(first)
             val batch = letters.filter { placeOf(it) == place }
             if (low && !userWork(batch)) continue

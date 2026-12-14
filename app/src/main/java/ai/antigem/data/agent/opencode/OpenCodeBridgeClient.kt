@@ -2,6 +2,7 @@ package ai.antigem.data.agent.opencode
 
 import ai.antigem.data.agent.claude.ClaudeProviderTestResponse
 import ai.antigem.data.agent.claude.ClaudeProviderTestResult
+import ai.antigem.data.memory.memoryPage
 import ai.antigem.ui.chat.ChatPerf
 import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.data.remote.AgyBridgeService
@@ -121,8 +122,10 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
     /** The event stream: OpenCode sends a heartbeat every 15 s, so a minute of silence means the connection is dead. */
     private val streamClient by lazy { bridge.client.newBuilder().readTimeout(60, TimeUnit.SECONDS).retryOnConnectionFailure(true).build() }
 
-    private suspend fun execute(request: Request): String = withContext(Dispatchers.IO) {
-        client.newCall(request).execute().use { resp ->
+    private suspend fun execute(request: Request, timeoutMs: Long? = null): String = withContext(Dispatchers.IO) {
+        val call = client.newCall(request)
+        if (timeoutMs != null) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             val isJson = text.trimStart().let { it.startsWith("{") || it.startsWith("[") }
             if (resp.code == 404 && !isJson) throw OpenCodeUnavailableException("This server has no OpenCode support yet. Update and restart the server.", outdated = true)
@@ -158,6 +161,9 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
     }
 
     suspend fun get(path: String) = api("GET", path)
+
+    internal suspend fun memoryMessages(path: String, onRead: (Long) -> Unit): JsonObject =
+        client.memoryPage(Request.Builder().url(url("/x$path")).get().build(), OpenCodeJson, onRead)
 
     /** [get], with the size of the answer in chars (a chat's messages are read in pages up to a size). */
     suspend fun getSized(path: String): Result<Pair<JsonElement, Int>> = runCatching {
@@ -256,12 +262,12 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
     suspend fun integrations(): Result<List<OpenCodeAuth.Integration>> =
         get("/integration").map { OpenCodeAuth.integrations(it.obj().a("data")) }
 
-    /** Starts an OAuth sign-in ([answer]: the method's form). */
-    suspend fun startOAuth(integrationId: String, methodId: String, answer: Map<String, JsonElement>): Result<OpenCodeAuth.Attempt> =
+    /** Starts an OAuth sign-in ([answer]: the method's form; [label]: optional custom account name). */
+    suspend fun startOAuth(integrationId: String, methodId: String, answer: Map<String, JsonElement>, label: String? = null): Result<OpenCodeAuth.Attempt> =
         post("/integration/$integrationId/connect/oauth", kotlinx.serialization.json.buildJsonObject {
             put("methodID", kotlinx.serialization.json.JsonPrimitive(methodId))
             if (answer.isNotEmpty()) put("answer", JsonObject(answer))
-            put("label", kotlinx.serialization.json.JsonPrimitive("Added from AntiGem"))
+            label?.trim()?.takeIf { it.isNotEmpty() }?.let { put("label", kotlinx.serialization.json.JsonPrimitive(it)) }
         }).mapCatching { OpenCodeAuth.attempt(it.obj()) ?: error("OpenCode did not start the sign-in") }
 
     suspend fun oauthStatus(integrationId: String, attemptId: String): Result<OpenCodeAuth.AttemptStatus> =
@@ -277,18 +283,18 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
         api("DELETE", "/integration/$integrationId/connect/oauth/$attemptId").map { }
 
     /** Uses credentials already on the server (Claude Code's login, an AWS profile, gcloud). */
-    suspend fun connectExternal(integrationId: String, methodId: String, answer: Map<String, JsonElement>): Result<Unit> =
+    suspend fun connectExternal(integrationId: String, methodId: String, answer: Map<String, JsonElement>, label: String? = null): Result<Unit> =
         post("/integration/$integrationId/connect/external", kotlinx.serialization.json.buildJsonObject {
             put("methodID", kotlinx.serialization.json.JsonPrimitive(methodId))
             if (answer.isNotEmpty()) put("answer", JsonObject(answer))
-            put("label", kotlinx.serialization.json.JsonPrimitive("Added from AntiGem"))
+            label?.trim()?.takeIf { it.isNotEmpty() }?.let { put("label", kotlinx.serialization.json.JsonPrimitive(it)) }
         }).map { }
 
-    suspend fun connectKey(integrationId: String, key: String, answer: Map<String, JsonElement> = emptyMap(), label: String = "Added from AntiGem"): Result<Unit> =
+    suspend fun connectKey(integrationId: String, key: String, answer: Map<String, JsonElement> = emptyMap(), label: String? = null): Result<Unit> =
         post("/integration/$integrationId/connect/key", kotlinx.serialization.json.buildJsonObject {
             put("key", kotlinx.serialization.json.JsonPrimitive(key))
             if (answer.isNotEmpty()) put("answer", JsonObject(answer))
-            put("label", kotlinx.serialization.json.JsonPrimitive(label))
+            label?.trim()?.takeIf { it.isNotEmpty() }?.let { put("label", kotlinx.serialization.json.JsonPrimitive(it)) }
         }).map { }
 
     /** The saved accounts (the bridge leaves their secrets out). */
@@ -299,6 +305,17 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
     }
 
     suspend fun activateCredential(id: String): Result<Unit> = post("/credential/$id/activate").map { }
+
+    /** Renames a saved account credential (`PATCH /api/credential/{id}`). */
+    suspend fun renameCredential(id: String, label: String): Result<Unit> {
+        val clean = label.trim()
+        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Account name cannot be empty"))
+        val encoded = java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+        return api("PATCH", "/credential/$encoded", kotlinx.serialization.json.buildJsonObject {
+            put("label", kotlinx.serialization.json.JsonPrimitive(clean))
+        }).map { }
+    }
+
     suspend fun removeCredential(id: String): Result<Unit> = api("DELETE", "/credential/$id").map { }
 
     /** Server mode: hands the 127.0.0.1 address a browser sign-in came back to over to the server (see the bridge). */
@@ -321,8 +338,8 @@ class OpenCodeBridgeClient(private val bridge: AgyBridgeService = AgyBridgeServi
     data class McpServer(val name: String, val saved: Boolean, val config: JsonObject?, val status: String?, val error: String?)
 
     /** The servers the app added plus every server OpenCode reports (the user's own config included), with their status. */
-    suspend fun mcpList(): Result<List<McpServer>> = runCatching {
-        val o = OpenCodeJson.parseToJsonElement(execute(Request.Builder().url(url("/mcp")).get().build())).obj()
+    suspend fun mcpList(timeoutMs: Long? = null): Result<List<McpServer>> = runCatching {
+        val o = OpenCodeJson.parseToJsonElement(execute(Request.Builder().url(url("/mcp")).get().build(), timeoutMs)).obj()
         if (o.bool("success") == false) error(o.str("error") ?: "Could not list the MCP servers")
         val saved = o.o("servers") ?: JsonObject(emptyMap())
         val live = o.o("status").a("data").orEmpty().mapNotNull { it.obj() }.associateBy { it.str("name").orEmpty() }

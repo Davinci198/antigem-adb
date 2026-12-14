@@ -75,16 +75,32 @@ type appliedBlock struct {
 	Undone      bool         `json:"undone,omitempty"`
 }
 
+// A small suffix of verified exchange boundaries is enough for common
+// regenerations. Never infer unchanged source text from a message count.
+type boundary struct {
+	Turns  int    `json:"turns"`
+	Bytes  int64  `json:"bytes"`
+	Digest string `json:"digest"`
+}
+
 // chatEntry is one chat's history file.
 type chatEntry struct {
-	File    string `json:"file"` // under the memory folder: history/<dir>/<name>.md
-	Title   string `json:"title"`
-	Agent   string `json:"agent"`
-	Project string `json:"project"`
-	Started int64  `json:"started"`
-	Updated int64  `json:"updated"`
-	Turns   int    `json:"turns"`            // turns in the file when the bridge last wrote it
-	Edited  bool   `json:"edited,omitempty"` // the user edited it: kept as is, new turns are added at the end
+	Recent []boundary `json:"recent,omitempty"`
+	Prompt string     `json:"prompt,omitempty"`
+	First  string     `json:"first,omitempty"`
+	// Chain of all source turns, and fingerprint of the final prompt and its replies.
+	Digest   string `json:"digest,omitempty"`
+	Anchor   string `json:"anchor,omitempty"`
+	AnchorID string `json:"anchor_id,omitempty"`
+	Bytes    int64  `json:"bytes,omitempty"`
+	File     string `json:"file"` // under the memory folder: history/<dir>/<name>.md
+	Title    string `json:"title"`
+	Agent    string `json:"agent"`
+	Project  string `json:"project"`
+	Started  int64  `json:"started"`
+	Updated  int64  `json:"updated"`
+	Turns    int    `json:"turns"`            // turns in the file when the bridge last wrote it
+	Edited   bool   `json:"edited,omitempty"` // the user edited it: kept as is, new turns are added at the end
 }
 
 type state struct {
@@ -99,8 +115,13 @@ type Manager struct {
 	root      string // ~/.antigem/memory
 	statePath string // ~/.antigem_bridge/memory/state.json
 
-	mu sync.Mutex
-	st *state
+	mu           sync.Mutex
+	st           *state
+	dirty        bool
+	shared       map[string]bool
+	movedFrom    []string
+	journalCount int
+	indexHead    map[string]string
 }
 
 func NewManager(homeDir string) *Manager {
@@ -133,6 +154,10 @@ func (m *Manager) stateLocked() *state {
 		st.Excluded = map[string]int64{}
 	}
 	m.st = st
+	m.loadJournalLocked()
+	// Old versions could assign the same path to two IDs. Split those
+	// entries before any edit or delete. Keep the only surviving copy.
+	m.splitSharedHistoryLocked()
 	return st
 }
 
@@ -162,7 +187,19 @@ func (m *Manager) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(m.statePath, b)
+	err = writeFileAtomic(m.statePath, b)
+	m.dirty = err != nil
+	if err == nil {
+		for _, path := range m.movedFrom {
+			_ = os.Remove(path)
+		}
+		m.movedFrom = nil
+	}
+	if err == nil && m.journalCount > 0 {
+		_ = os.Remove(m.statePath + ".log")
+		m.journalCount = 0
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------------------------- paths and names
