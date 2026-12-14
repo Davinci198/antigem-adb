@@ -91,10 +91,16 @@ class ModelScanStore(private val prefs: ScanPrefs? = null) {
         persist()
     }
 
-    /** Drops one agent's provider verdicts before a forced rescan. Other agents and providers keep theirs. */
-    fun clearProvider(agent: String, providerId: String) {
+    /**
+     * Drops one agent's provider verdicts before a forced rescan. Other agents and providers keep theirs.
+     * The endpoint alias keys of the same models are dropped too when [baseUrl] is given, so a Retest never reads
+     * the old verdict back through the alias.
+     */
+    fun clearProvider(agent: String, providerId: String, baseUrl: String? = null) {
         val prefix = ScanKeys.prefix(agent, providerId)
+        val models = verdicts.keys.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }
         verdicts.keys.removeIf { it.startsWith(prefix) }
+        if (baseUrl != null) models.forEach { m -> ScanKeys.aliasKey(baseUrl, m)?.let { verdicts.remove(it) } }
         _revision.value = _revision.value + 1
         persist()
     }
@@ -109,7 +115,7 @@ class ModelScanStore(private val prefs: ScanPrefs? = null) {
     // ── persistence ───────────────────────────────────────────────────────
 
     private fun restore() {
-        val raw = prefs?.getString(KEY_VERDICTS, null) ?: return
+        val raw = prefs?.getString(KEY_VERDICTS) ?: return
         runCatching {
             val restored = json.decodeFromString(mapSerializer, raw)
             verdicts.putAll(restored)

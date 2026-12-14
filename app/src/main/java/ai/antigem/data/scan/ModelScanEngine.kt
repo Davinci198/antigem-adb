@@ -21,7 +21,7 @@ class ModelScanEngine(
     concurrency: Int = DEFAULT_CONCURRENCY,
     private val retryDelayMs: Long = DEFAULT_RETRY_DELAY_MS,
 ) {
-    private val permits = Semaphore(concurrency.coerceIn(1, MAX_CONCURRENCY))
+    private val permits = if (concurrency == DEFAULT_CONCURRENCY) sharedPermits else Semaphore(concurrency.coerceIn(1, MAX_CONCURRENCY))
 
     /**
      * Probes [models] and calls [onVerdict] once per model with its final verdict.
@@ -61,6 +61,8 @@ class ModelScanEngine(
         }
 
     companion object {
+        /** One budget shared by every default-concurrency engine, so four is the app-wide limit and not four per agent. */
+        private val sharedPermits = Semaphore(DEFAULT_CONCURRENCY)
         const val DEFAULT_CONCURRENCY = 4
         const val MAX_CONCURRENCY = 6
         const val DEFAULT_RETRY_DELAY_MS = 1_200L
