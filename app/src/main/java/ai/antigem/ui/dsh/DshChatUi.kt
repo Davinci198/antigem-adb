@@ -78,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ai.antigem.data.agent.claude.ClaudeProviderTestResult
 import ai.antigem.data.agent.dsh.DshApprovals
 import ai.antigem.data.agent.dsh.DshChatBackend
 import ai.antigem.data.agent.dsh.DshPending
@@ -85,6 +86,9 @@ import ai.antigem.data.agent.dsh.DshPreferences
 import ai.antigem.data.agent.dsh.DshState
 import ai.antigem.data.agent.dsh.DshTranscript
 import ai.antigem.data.agent.opencode.str
+import ai.antigem.data.scan.ScanCounts
+import ai.antigem.data.scan.ScanFilter
+import ai.antigem.data.scan.ScanKeys
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.domain.model.AiModel
 import ai.antigem.domain.model.ChatMessage
@@ -93,6 +97,8 @@ import ai.antigem.ui.agents.ApprovalChoice
 import ai.antigem.ui.agents.ApprovalItem
 import ai.antigem.ui.claude.ControlChip
 import ai.antigem.ui.components.DshAccent
+import ai.antigem.ui.scan.ScanFilterRow
+import ai.antigem.ui.scan.ScanVerdictBadge
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
 
@@ -550,11 +556,22 @@ fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss
     val refreshing by backend.isRefreshingModels.collectAsState()
     val error by backend.modelsError.collectAsState()
     val live by backend.models.collectAsState()
+    // every recorded verdict bumps the store's revision: reading it recomposes the rows with their new badges
+    val scanRevision by backend.scanStore.revision.collectAsState()
+    val isScanning by backend.isScanning.collectAsState()
+    val scanningProvider by backend.scanningProvider.collectAsState()
+    val scanProgress by backend.scanProgress.collectAsState()
+    val scanError by backend.scanError.collectAsState()
     var query by remember { mutableStateOf("") }
+    var scanFilter by remember { mutableStateOf(ScanFilter.ALL) }
     // the provider chip last picked ("" = All); a provider that is gone shows All
     var filter by remember { mutableStateOf(backend.prefs.pickerProvider()) }
     // the list comes from the running dsh: read it (starting dsh) when the picker opens without it
     LaunchedEffect(Unit) { if (live.isEmpty()) backend.refreshModels() }
+
+    // one model's verdict, under the provider and model id the bridge knows
+    fun verdictOf(m: AiModel): ClaudeProviderTestResult? =
+        backend.verdictFor(DshPreferences.providerOf(m.id), DshPreferences.modelOf(m.id))
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -577,11 +594,26 @@ fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss
                     byProvider.map { (id, list) -> ai.antigem.ui.models.ProviderChip(id, list.first().baseName.ifBlank { id }, list.size, list.any { it.id == selected }) }
             }
             val shownProvider = filter.takeIf { f -> chips.any { it.key == f } }.orEmpty()
-            val shown = remember(models, query, shownProvider) {
+            val shown = remember(models, query, shownProvider, scanFilter, scanRevision) {
                 byProvider.filterKeys { shownProvider.isEmpty() || it == shownProvider }
                     .mapValues { (_, list) ->
-                        list.filter { m -> query.isBlank() || m.displayName.contains(query, true) || m.id.contains(query, true) || m.description.contains(query, true) }
+                        list.filter { m ->
+                            (query.isBlank() || m.displayName.contains(query, true) || m.id.contains(query, true) || m.description.contains(query, true)) &&
+                                ScanKeys.matches(verdictOf(m), scanFilter)
+                        }
                     }.filterValues { it.isNotEmpty() }
+            }
+            // the counters of the models under the provider chip (the text query and the filter do not change them)
+            val counts = remember(models, shownProvider, scanRevision) {
+                var total = 0
+                var working = 0
+                var broken = 0
+                var scanned = 0
+                for ((provider, list) in byProvider.filterKeys { shownProvider.isEmpty() || it == shownProvider }) {
+                    val c = backend.scanCounts(provider, list.map { DshPreferences.modelOf(it.id) })
+                    total += c.total; working += c.working; broken += c.broken; scanned += c.scanned
+                }
+                ScanCounts(total, working, broken, scanned)
             }
             Spacer(Modifier.height(10.dp))
             if (models.size > 8) {
@@ -599,6 +631,14 @@ fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss
                 }
                 Spacer(Modifier.height(8.dp))
             }
+            if (counts.scanned > 0) {
+                ScanFilterRow(counts, scanFilter, DshAccent, { scanFilter = it })
+                Spacer(Modifier.height(8.dp))
+            }
+            scanError?.let {
+                Text(L.modelscan.error(it), fontSize = 12.sp, color = MaterialTheme.colorScheme.error,
+                    maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 6.dp))
+            }
             if (live.isEmpty() && refreshing) Text(L.dsh.chatUi.startingDeepseekHarnessToListIts, fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f), modifier = Modifier.padding(vertical = 4.dp))
             error?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error, maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 6.dp)) }
@@ -608,15 +648,31 @@ fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss
             )
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
                 shown.forEach { (provider, list) ->
-                    if (shown.size > 1 || chips.isEmpty()) item(key = "provider:$provider") {
-                        Text(
-                            "${list.first().baseName.ifBlank { provider }} · ${list.size}",
-                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = DshAccent,
-                            modifier = Modifier.padding(top = 12.dp, bottom = 4.dp, start = 4.dp)
-                        )
+                    item(key = "provider:$provider") {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp, start = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${list.first().baseName.ifBlank { provider }} · ${list.size}",
+                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = DshAccent,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (scanningProvider == provider) {
+                                Text(L.modelscan.progress(scanProgress.first, scanProgress.second), fontSize = 11.sp, color = DshAccent)
+                            } else {
+                                val providerCounts = backend.scanCounts(provider, list.map { DshPreferences.modelOf(it.id) })
+                                TextButton(enabled = !isScanning, onClick = { backend.scanProvider(provider, force = providerCounts.scanned > 0) }) {
+                                    Text(
+                                        if (providerCounts.scanned > 0) L.modelscan.retest else L.modelscan.test,
+                                        fontSize = 11.5.sp, color = DshAccent
+                                    )
+                                }
+                            }
+                        }
                     }
                     items(list, key = { it.id }) { m ->
-                        DshModelRow(m, m.id == selected) {
+                        DshModelRow(m, m.id == selected, verdictOf(m)) {
                             if (isRunning) {
                                 android.widget.Toast.makeText(
                                     context,
@@ -642,7 +698,7 @@ fun DshModelSheet(backend: DshChatBackend, onOpenSettings: () -> Unit, onDismiss
 }
 
 @Composable
-private fun DshModelRow(m: AiModel, isOn: Boolean, onPick: () -> Unit) {
+private fun DshModelRow(m: AiModel, isOn: Boolean, verdict: ClaudeProviderTestResult?, onPick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = if (isOn) DshAccent.copy(alpha = 0.1f) else MaterialTheme.colorScheme.surface,
@@ -661,6 +717,10 @@ private fun DshModelRow(m: AiModel, isOn: Boolean, onPick: () -> Unit) {
             if (m.supportsThinking) {
                 Spacer(Modifier.width(4.dp))
                 Icon(Icons.Outlined.Psychology, L.dsh.chatUi.reasoning, tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f), modifier = Modifier.size(16.dp))
+            }
+            verdict?.let {
+                Spacer(Modifier.width(6.dp))
+                ScanVerdictBadge(it)
             }
             if (isOn) {
                 Spacer(Modifier.width(6.dp))
