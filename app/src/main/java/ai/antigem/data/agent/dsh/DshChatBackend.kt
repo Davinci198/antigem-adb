@@ -5,6 +5,7 @@ import android.util.Log
 import ai.antigem.data.agent.queue.QueueDelivery
 import ai.antigem.data.agent.AgentChatBackend
 import ai.antigem.data.agent.ChatSessionStore
+import ai.antigem.data.agent.claude.ClaudeProviderTestResult
 import ai.antigem.data.agent.claude.isBridgeUnreachable
 import ai.antigem.data.agent.opencode.a
 import ai.antigem.data.agent.opencode.bool
@@ -13,6 +14,9 @@ import ai.antigem.data.agent.opencode.o
 import ai.antigem.data.agent.opencode.obj
 import ai.antigem.data.agent.opencode.str
 import ai.antigem.data.remote.dto.AskQuestionResponseItemDto
+import ai.antigem.data.scan.ModelScanEngine
+import ai.antigem.data.scan.ModelScanStore
+import ai.antigem.data.scan.ScanCounts
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.domain.model.AiModel
 import ai.antigem.domain.model.ChatAttachment
@@ -21,6 +25,7 @@ import ai.antigem.domain.model.Conversation
 import ai.antigem.domain.model.ModelFamily
 import ai.antigem.domain.model.QueuedMessage
 import ai.antigem.domain.model.ToolCall
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -130,6 +135,20 @@ class DshChatBackend(
     val modelsError: StateFlow<String?> = _modelsError.asStateFlow()
     private val _isRefreshingModels = MutableStateFlow(false)
     val isRefreshingModels: StateFlow<Boolean> = _isRefreshingModels.asStateFlow()
+
+    // ---- model scan (shared with every agent's picker; see data/scan)
+    /** The verdicts of every agent, persisted: the same store the other pickers write. */
+    val scanStore by lazy { ModelScanStore.shared(application) }
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+    private val _scanningProvider = MutableStateFlow<String?>(null)
+    /** The provider whose models are being probed right now (null: no scan). */
+    val scanningProvider: StateFlow<String?> = _scanningProvider.asStateFlow()
+    private val _scanProgress = MutableStateFlow(0 to 0)
+    /** (done, total) of the running scan. */
+    val scanProgress: StateFlow<Pair<Int, Int>> = _scanProgress.asStateFlow()
+    private val _scanError = MutableStateFlow<String?>(null)
+    val scanError: StateFlow<String?> = _scanError.asStateFlow()
     private val _selectedModelId = MutableStateFlow(prefs.model.value)
     /** "provider/model" of the chat on screen (blank: dsh's default route). */
     val selectedModelId: StateFlow<String> = _selectedModelId.asStateFlow()
@@ -590,6 +609,82 @@ class DshChatBackend(
 
     /** The effort [modelId] uses by default, null when not known. */
     fun defaultEffortOf(modelId: String): String? = modelDefaultEffort[modelId]?.takeIf { it.isNotBlank() }
+
+    // ------------------------------------------------------------------ model scan
+
+    /**
+     * Probes one provider's models with one short message each and records every verdict in [scanStore].
+     *
+     * Only a saved custom provider can be probed: a built-in route has no base URL in the bridge config, and the
+     * scan speaks the OpenAI APIs (an anthropic or google endpoint is skipped). A normal run probes only the models
+     * without a verdict; [force] (Retest) drops this provider's verdicts first and probes all of them.
+     */
+    fun scanProvider(providerId: String, force: Boolean = false) {
+        if (_isScanning.value || providerId.isBlank()) return
+        val provider = settings.config.value?.custom_providers?.find { it.id == providerId }
+        val api = provider?.api.orEmpty()
+        if (provider == null || (api.isNotBlank() && api != DshCustomProvider.API_CHAT && api != DshCustomProvider.API_RESPONSES)) {
+            _scanError.value = L.modelscan.notProbeable + if (api.isNotBlank()) " ($api)" else ""
+            return
+        }
+        val ids = _models.value.filter { it.provider == providerId }.map { it.id }.filter { it.isNotBlank() }.distinct()
+        if (ids.isEmpty()) {
+            _scanError.value = L.dsh.chatUi.noModelsYetAddAProviders
+            return
+        }
+        val baseUrl = provider.base_url
+        _isScanning.value = true
+        _scanningProvider.value = providerId
+        _scanError.value = null
+        backendScope.launch {
+            try {
+                if (force) scanStore.clearProvider("dsh", providerId, baseUrl)
+                val pending = if (force) ids else scanStore.unscanned("dsh", providerId, ids, baseUrl)
+                _scanProgress.value = 0 to pending.size
+                ModelScanEngine().scan(
+                    models = pending,
+                    probe = { model ->
+                        client.testProvider(provider, apiKey = "", model = model).fold(
+                            onSuccess = { it.toVerdict(model) },
+                            onFailure = { ClaudeProviderTestResult(model = model, error = it.message ?: L.dsh.providers.theTestDidNotRun) }
+                        )
+                    },
+                    onVerdict = { model, result ->
+                        scanStore.recordProgress("dsh", providerId, model, result, baseUrl)
+                        val (done, total) = _scanProgress.value
+                        _scanProgress.value = done + 1 to total
+                    }
+                )
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                _scanError.value = t.message ?: L.dsh.providers.theTestDidNotRun
+            } finally {
+                _scanningProvider.value = null
+                _isScanning.value = false
+            }
+        }
+    }
+
+    /** The stored verdict of one model of [providerId] (its endpoint alias too), null when it was never scanned. */
+    fun verdictFor(providerId: String, modelId: String): ClaudeProviderTestResult? =
+        scanStore.verdict("dsh", providerId, modelId, baseUrlOf(providerId))
+
+    fun verdictFor(model: DshModel): ClaudeProviderTestResult? = verdictFor(model.provider, model.id)
+
+    /** The All / Working / Broken counters of one provider's models. */
+    fun scanCounts(providerId: String, modelIds: List<String>): ScanCounts =
+        scanStore.counts("dsh", providerId, modelIds, baseUrlOf(providerId))
+
+    /** The endpoint of a saved provider (a built-in route has no base URL in the bridge config). */
+    private fun baseUrlOf(providerId: String): String? =
+        settings.config.value?.custom_providers?.find { it.id == providerId }?.base_url?.takeIf { it.isNotBlank() }
+
+    /** The test answer as the shared store keeps it (same fields, the scan's own model id kept). */
+    private fun DshProviderTestResult.toVerdict(model: String) = ClaudeProviderTestResult(
+        ok = ok, status = status, latency_ms = latency_ms, model = model.ifBlank { this.model },
+        reply = reply, error = error, hint = hint, url = url
+    )
 
     /** Switches the model of any chat (open or not); applies to its next message. */
     suspend fun switchModelOf(sessionId: String, modelId: String, effort: String? = null): Result<Unit> {

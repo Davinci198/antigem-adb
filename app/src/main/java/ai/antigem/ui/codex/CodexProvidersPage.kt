@@ -85,12 +85,16 @@ import ai.antigem.data.agent.codex.CodexProviderModel
 import ai.antigem.data.agent.codex.CodexProviderTestResult
 import ai.antigem.data.agent.codex.effortLabel
 import ai.antigem.data.agent.codex.sizeLabel
+import ai.antigem.data.scan.ScanFilter
+import ai.antigem.data.scan.ScanKeys
 import ai.antigem.i18n.L
 import ai.antigem.theme.QuotaAmber
 import ai.antigem.theme.QuotaGreen
 import ai.antigem.theme.QuotaRed
 import ai.antigem.ui.claude.ClaudeCard
 import ai.antigem.ui.components.CodexAccent
+import ai.antigem.ui.scan.ScanFilterRow
+import ai.antigem.ui.scan.ScanVerdictBadge
 import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.ui.components.toggleRowSemantics
 import kotlinx.coroutines.launch
@@ -136,6 +140,12 @@ fun CodexProvidersPage(backend: CodexChatBackend) {
     var importing by remember { mutableStateOf<String?>(null) }
     val testing = remember { mutableStateMapOf<String, Boolean>() }
     val results = remember { mutableStateMapOf<String, CodexProviderTestResult>() }
+    val scanRevision by backend.scanStore.revision.collectAsState()
+    val scanningProvider by backend.scanningProvider.collectAsState()
+    val isScanning by backend.isScanning.collectAsState()
+    val scanProgress by backend.scanProgress.collectAsState()
+    val scanError by backend.scanError.collectAsState()
+    var lastScanProvider by remember { mutableStateOf<String?>(null) }
     val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
 
     suspend fun reload() {
@@ -252,8 +262,22 @@ fun CodexProvidersPage(backend: CodexChatBackend) {
         }
 
         providers.forEach { p ->
+            val counts = remember(scanRevision, p) {
+                backend.scanStore.counts("codex", p.id, p.models.map { it.id }, p.base_url)
+            }
             ProviderCard(
                 p = p,
+                scanned = counts.scanned,
+                counts = counts,
+                verdictFor = { backend.verdictFor(p, it) },
+                scanning = scanningProvider == p.id,
+                scanBusy = isScanning,
+                progress = scanProgress,
+                scanError = scanError.takeIf { lastScanProvider == p.id },
+                onScan = { force ->
+                    lastScanProvider = p.id
+                    backend.scanProvider(p, force)
+                },
                 testing = testing[p.id] == true,
                 result = results[p.id],
                 onEdit = { editing = p to null },
@@ -328,6 +352,14 @@ fun CodexProvidersPage(backend: CodexChatBackend) {
 @Composable
 private fun ProviderCard(
     p: CodexProvider,
+    scanned: Int,
+    counts: ai.antigem.data.scan.ScanCounts,
+    verdictFor: (String) -> ai.antigem.data.agent.claude.ClaudeProviderTestResult?,
+    scanning: Boolean,
+    scanBusy: Boolean,
+    progress: Pair<Int, Int>,
+    scanError: String?,
+    onScan: (Boolean) -> Unit,
     testing: Boolean,
     result: CodexProviderTestResult?,
     onEdit: () -> Unit,
@@ -336,6 +368,7 @@ private fun ProviderCard(
 ) {
     val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
     var expanded by remember(p.id) { mutableStateOf(false) }
+    var scanFilter by remember(p.id) { mutableStateOf(ScanFilter.ALL) }
     ClaudeCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -360,18 +393,25 @@ private fun ProviderCard(
         Spacer(Modifier.size(8.dp))
         Text(L.codex.providers.modelsCount(p.models.size), fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
         if (p.models.isEmpty()) Text(L.codex.providers.noneYetOpenEditToAdd, fontSize = 11.5.sp, color = QuotaAmber)
-        (if (expanded) p.models else p.models.take(5)).forEach { m ->
+        if (scanned > 0) {
+            ScanFilterRow(counts, scanFilter, CodexAccent, { scanFilter = it })
+        }
+        val visibleModels = p.models.filter { ScanKeys.matches(verdictFor(it.id), scanFilter) }
+        (if (expanded) visibleModels else visibleModels.take(5)).forEach { m ->
             Column(Modifier.padding(vertical = 3.dp)) {
-                Text(m.name?.takeIf { it.isNotBlank() } ?: m.id, fontSize = 13.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(m.name?.takeIf { it.isNotBlank() } ?: m.id, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    verdictFor(m.id)?.let { ScanVerdictBadge(it) }
+                }
                 Text(
                     listOfNotNull(m.id.takeIf { !m.name.isNullOrBlank() }, m.sizeLabel(p) ?: L.codex.providers.contextUnknown, m.effortLabel(), L.codex.providers.images.takeIf { m.images }).joinToString(" · "),
                     fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = muted
                 )
             }
         }
-        if (p.models.size > 5) {
+        if (visibleModels.size > 5) {
             TextButton(onClick = { expanded = !expanded }) {
-                Text(if (expanded) L.codex.providers.showFewer else L.codex.providers.showAllCount(p.models.size), color = CodexAccent, fontSize = 12.sp)
+                Text(if (expanded) L.codex.providers.showFewer else L.codex.providers.showAllCount(visibleModels.size), color = CodexAccent, fontSize = 12.sp)
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -381,7 +421,15 @@ private fun ProviderCard(
                 Text(L.codex.providers.testConnection, color = CodexAccent)
             }
             if (testing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = CodexAccent)
+            TextButton(enabled = !scanBusy && p.models.isNotEmpty(), onClick = {
+                scanFilter = ScanFilter.ALL
+                onScan(scanned > 0)
+            }) {
+                Text(if (scanned > 0) L.modelscan.retest else L.modelscan.scanAll, color = CodexAccent)
+            }
         }
+        if (scanning) Text(L.modelscan.progress(progress.first, progress.second), fontSize = 11.5.sp, color = muted)
+        scanError?.let { Text(L.modelscan.error(it), fontSize = 11.5.sp, color = MaterialTheme.colorScheme.error) }
         result?.let { TestResultView(it) }
     }
 }

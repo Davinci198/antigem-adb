@@ -12,6 +12,8 @@ import ai.antigem.domain.model.AiModel
 import ai.antigem.domain.model.ChatAttachment
 import ai.antigem.domain.model.ChatMessage
 import ai.antigem.domain.model.Conversation
+import ai.antigem.data.scan.ModelScanEngine
+import ai.antigem.data.scan.ModelScanStore
 import ai.antigem.domain.model.ToolCall
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -143,6 +146,17 @@ class ClaudeChatBackend(
     val settingsConflicts: StateFlow<List<String>> = _settingsConflicts.asStateFlow()
     private val _providers = MutableStateFlow<List<ClaudeProvider>>(emptyList())
     val providers: StateFlow<List<ClaudeProvider>> = _providers.asStateFlow()
+
+    // ---- model scan: every verdict lands in the shared store, so the providers page and the picker show the same
+    val scanStore by lazy { ModelScanStore.shared(application) }
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+    private val _scanningProvider = MutableStateFlow<String?>(null)
+    val scanningProvider: StateFlow<String?> = _scanningProvider.asStateFlow()
+    private val _scanProgress = MutableStateFlow(0 to 0)
+    val scanProgress: StateFlow<Pair<Int, Int>> = _scanProgress.asStateFlow()
+    private val _scanError = MutableStateFlow<String?>(null)
+    val scanError: StateFlow<String?> = _scanError.asStateFlow()
 
     /** The model picker's provider chip, kept on this device (see [ClaudePreferences.pickerProvider]). */
     fun pickerProvider(): String? = prefs.pickerProvider()
@@ -1296,6 +1310,45 @@ class ClaudeChatBackend(
                 { ClaudeProviderTestResult(error = it.message ?: L.agent.claudeChatBackend.theBridgeIsNotReachable2) }
             )
             onResult(res)
+        }
+    }
+
+    /** The stored verdict for one of [provider]'s models, or null when it has never been probed. */
+    fun verdictFor(provider: ClaudeProvider, modelId: String): ClaudeProviderTestResult? =
+        scanStore.verdict("claude", provider.id, modelId, provider.base_url)
+
+    /**
+     * Probes every model of [provider] through the shared engine (four at a time, one 429 retry) and records each
+     * verdict as it arrives. A normal run only asks for the models without a verdict ([force] rescans them all).
+     */
+    fun scanProvider(provider: ClaudeProvider, force: Boolean = false) {
+        if (_isScanning.value || provider.id.isBlank()) return
+        _isScanning.value = true
+        _scanningProvider.value = provider.id
+        _scanError.value = null
+        backendScope.launch {
+            try {
+                val ids = provider.models.map { it.id }.filter { it.isNotBlank() }.distinct()
+                if (force) scanStore.clearProvider("claude", provider.id, provider.base_url)
+                val pending = if (force) ids else scanStore.unscanned("claude", provider.id, ids, provider.base_url)
+                _scanProgress.value = 0 to pending.size
+                ModelScanEngine().scan(pending, probe = { model ->
+                    client.testProvider(provider, model).fold(
+                        { it.result ?: ClaudeProviderTestResult(model = model, error = it.error ?: L.agent.claudeChatBackend.theBridgeGaveNoAnswer) },
+                        { ClaudeProviderTestResult(model = model, error = it.message ?: L.agent.claudeChatBackend.theBridgeIsNotReachable2) }
+                    )
+                }, onVerdict = { model, result ->
+                    scanStore.recordProgress("claude", provider.id, model, result, provider.base_url)
+                    _scanProgress.update { (done, _) -> (done + 1) to pending.size }
+                })
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scanError.value = e.message ?: L.agent.claudeChatBackend.theBridgeIsNotReachable2
+            } finally {
+                _scanningProvider.value = null
+                _isScanning.value = false
+            }
         }
     }
 
