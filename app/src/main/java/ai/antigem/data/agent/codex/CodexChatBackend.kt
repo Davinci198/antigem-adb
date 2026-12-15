@@ -6,7 +6,6 @@ import ai.antigem.data.agent.queue.QueueDelivery
 import ai.antigem.data.agent.AgentChatBackend
 import ai.antigem.data.agent.ChatSessionStore
 import ai.antigem.data.agent.claude.isBridgeUnreachable
-import ai.antigem.data.agent.claude.ClaudeProviderTestResult
 import ai.antigem.data.agent.opencode.a
 import ai.antigem.data.agent.opencode.bool
 import ai.antigem.data.agent.opencode.dbl
@@ -16,8 +15,6 @@ import ai.antigem.data.agent.opencode.obj
 import ai.antigem.data.agent.opencode.str
 import ai.antigem.data.remote.McpDeviceId
 import ai.antigem.data.remote.dto.AskQuestionResponseItemDto
-import ai.antigem.data.scan.ModelScanEngine
-import ai.antigem.data.scan.ModelScanStore
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.domain.model.AiModel
 import ai.antigem.domain.model.ChatAttachment
@@ -39,7 +36,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -158,15 +154,6 @@ class CodexChatBackend(
     // ---- custom providers (OpenAI Responses-compatible APIs; their models are "@provider/model")
     private val _providers = MutableStateFlow<List<CodexProvider>>(emptyList())
     val providers: StateFlow<List<CodexProvider>> = _providers.asStateFlow()
-    val scanStore by lazy { ModelScanStore.shared(application) }
-    private val _isScanning = MutableStateFlow(false)
-    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
-    private val _scanningProvider = MutableStateFlow<String?>(null)
-    val scanningProvider: StateFlow<String?> = _scanningProvider.asStateFlow()
-    private val _scanProgress = MutableStateFlow(0 to 0)
-    val scanProgress: StateFlow<Pair<Int, Int>> = _scanProgress.asStateFlow()
-    private val _scanError = MutableStateFlow<String?>(null)
-    val scanError: StateFlow<String?> = _scanError.asStateFlow()
     private val _pendingProviderSwitch = MutableStateFlow<CodexProviderSwitch?>(null)
     /** A model of another provider was picked in a chat that already ran: the user is asked first. */
     val pendingProviderSwitch: StateFlow<CodexProviderSwitch?> = _pendingProviderSwitch.asStateFlow()
@@ -728,43 +715,6 @@ class CodexChatBackend(
         backendScope.launch {
             val res = client.testProvider(provider, model).getOrElse { CodexProviderTestResult(error = it.message ?: L.codex.providers.failed) }
             kotlinx.coroutines.withContext(Dispatchers.Main) { onDone(res) }
-        }
-    }
-
-    fun verdictFor(provider: CodexProvider, modelId: String): ClaudeProviderTestResult? =
-        scanStore.verdict("codex", provider.id, modelId, provider.base_url)
-
-    fun scanProvider(provider: CodexProvider, force: Boolean = false) {
-        if (_isScanning.value || provider.id.isBlank()) return
-        _isScanning.value = true
-        _scanningProvider.value = provider.id
-        _scanError.value = null
-        backendScope.launch {
-            try {
-                val ids = provider.models.map { it.id }.filter { it.isNotBlank() }.distinct()
-                if (force) scanStore.clearProvider("codex", provider.id, provider.base_url)
-                val pending = if (force) ids else scanStore.unscanned("codex", provider.id, ids, provider.base_url)
-                _scanProgress.value = 0 to pending.size
-                ModelScanEngine().scan(pending, probe = { model ->
-                    val result = client.testProvider(provider, model).getOrElse {
-                        CodexProviderTestResult(model = model, error = it.message ?: L.codex.providers.failed)
-                    }
-                    ClaudeProviderTestResult(
-                        ok = result.ok, status = result.status, latency_ms = result.latency_ms,
-                        model = model, error = result.error
-                    )
-                }, onVerdict = { model, result ->
-                    scanStore.recordProgress("codex", provider.id, model, result, provider.base_url)
-                    _scanProgress.update { (done, _) -> (done + 1) to pending.size }
-                })
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _scanError.value = e.message ?: L.codex.providers.failed
-            } finally {
-                _scanningProvider.value = null
-                _isScanning.value = false
-            }
         }
     }
 

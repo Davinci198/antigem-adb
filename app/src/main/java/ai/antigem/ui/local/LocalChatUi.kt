@@ -402,11 +402,6 @@ fun LocalModelSheet(backend: LocalChatBackend, onOpenSettings: () -> Unit, onDis
     val engine by LocalLlmEngine.state.collectAsState()
     LaunchedEffect(Unit) { backend.refreshModels() }
     ClaudePickerSheet(L.local.chatUi.model, L.local.chatUi.modelsDownloadedToThisPhoneEach, onDismiss, agent = AgentKind.LOCAL) {
-        Text(
-            "${L.modelscan.notProbeable} · ${L.modelscan.localDetail}",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
-        )
         if (models.isEmpty()) {
             Note(L.local.chatUi.noModelDownloadedYet)
         }

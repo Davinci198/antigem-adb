@@ -68,12 +68,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.antigem.data.agent.claude.ClaudeAccountManager
 import ai.antigem.data.agent.claude.ClaudeChatBackend
-import ai.antigem.data.agent.claude.ClaudeProviderTestResult
 import ai.antigem.data.agent.claude.contextLabel
 import ai.antigem.data.agent.claude.thinkingLabel
 import ai.antigem.data.agent.claude.ClaudePreferences
 import ai.antigem.data.agent.claude.ClaudeQuotaGroups
-import ai.antigem.ui.scan.ScanVerdictBadge
 import ai.antigem.theme.QuotaAmber
 import ai.antigem.theme.QuotaGreen
 import ai.antigem.theme.QuotaRed
@@ -298,8 +296,6 @@ fun ClaudeModelSheet(
     val usage by account.usage.collectAsState()
     val liveLimits by backend.rateLimits.collectAsState()
     val providers by backend.providers.collectAsState()
-    // verdicts change while a scan runs; the store bumps revision instead of exposing its map
-    val scanRevision by backend.scanStore.revision.collectAsState()
     val accountState by account.state.collectAsState()
     val cardColor = claudeCardColor()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -337,8 +333,7 @@ fun ClaudeModelSheet(
                 models.isNotEmpty() -> models.map { Triple(it.value, it.displayName.ifBlank { it.value }, it.description) }
                 else -> fallback.filter { ClaudeChatBackend.providerOf(it.id).isEmpty() }.map { Triple(it.id, it.displayName, it.description) }
             }
-            // keyed on the store's revision so a running scan refreshes the badges below without copying verdicts
-            val customSections = remember(scanRevision, providers) { providers.filter { it.models.isNotEmpty() } }
+            val customSections = providers.filter { it.models.isNotEmpty() }
             val customCount = customSections.sumOf { it.models.size }
 
             // provider chips once a custom provider has models: All, the Claude plan, then each provider. The last one
@@ -415,8 +410,7 @@ fun ClaudeModelSheet(
                 desc: String,
                 warnDesc: Boolean = false,
                 accent: Color = ClaudeAccent,
-                groupControl: (@Composable () -> Unit)? = null,
-                verdict: ClaudeProviderTestResult? = null
+                groupControl: (@Composable () -> Unit)? = null
             ) {
                 val isSel = value == selected
                 Surface(
@@ -449,10 +443,6 @@ fun ClaudeModelSheet(
                                         color = if (warnDesc) ai.antigem.theme.QuotaAmber else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                                     )
                                 }
-                            }
-                            if (verdict != null) {
-                                Spacer(Modifier.width(8.dp))
-                                ScanVerdictBadge(verdict)
                             }
                             if (isSel && groupControl == null) {
                                 Spacer(Modifier.width(8.dp))
@@ -545,8 +535,7 @@ fun ClaudeModelSheet(
                             "@${p.id}/${m.id}",
                             m.name?.takeIf { it.isNotBlank() } ?: m.id,
                             listOfNotNull(m.id.takeIf { !m.name.isNullOrBlank() }, ctxLabel ?: L.claude.chatControls.contextUnknown, m.thinkingLabel(p)).joinToString(" · "),
-                            warnDesc = ctxLabel == null,
-                            verdict = backend.verdictFor(p, m.id)
+                            warnDesc = ctxLabel == null
                         )
                     }
                 }

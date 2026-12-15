@@ -91,8 +91,6 @@ import ai.antigem.data.agent.claude.contextLabel
 import ai.antigem.data.agent.claude.limitsOf
 import ai.antigem.data.agent.claude.thinkingLabel
 import ai.antigem.data.agent.claude.tokenLabel
-import ai.antigem.data.scan.ScanFilter
-import ai.antigem.data.scan.ScanKeys
 import ai.antigem.theme.QuotaAmber
 import ai.antigem.theme.QuotaGreen
 import ai.antigem.theme.QuotaRed
@@ -109,8 +107,6 @@ import ai.antigem.ui.settings.SettingsSection
 import ai.antigem.ui.settings.search.searchableSetting
 import ai.antigem.ui.components.LocalTalkBackOn
 import ai.antigem.ui.components.a11yMinTouchTarget
-import ai.antigem.ui.scan.ScanFilterRow
-import ai.antigem.ui.scan.ScanVerdictBadge
 
 private const val OPENROUTER_BASE_URL = "https://openrouter.ai/api"
 
@@ -172,14 +168,6 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
     var restarting by remember { mutableStateOf(false) }
     val testing = remember { mutableStateMapOf<String, Boolean>() }
     val results = remember { mutableStateMapOf<String, ClaudeProviderTestResult>() }
-    val scanStore = backend.scanStore
-    val scanRevision by scanStore.revision.collectAsState()
-    val isScanning by backend.isScanning.collectAsState()
-    val scanningProvider by backend.scanningProvider.collectAsState()
-    val scanProgress by backend.scanProgress.collectAsState()
-    val scanError by backend.scanError.collectAsState()
-    // the provider the last scan was started on, so its error stays on its card after the run finished
-    var lastScanProvider by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         backend.refreshProviders()
         deps.config.loadSettings()
@@ -268,22 +256,8 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
     }
 
     providers.forEach { p ->
-        // recomputed on every verdict: the store bumps revision instead of exposing the map
-        val counts = remember(scanRevision, p) {
-            scanStore.counts("claude", p.id, p.models.map { it.id }.filter { it.isNotBlank() }, p.base_url)
-        }
         ProviderCard(
             p = p,
-            counts = counts,
-            verdictFor = { m -> backend.verdictFor(p, m) },
-            scanning = scanningProvider == p.id,
-            scanBusy = isScanning,
-            progress = scanProgress,
-            scanError = scanError.takeIf { lastScanProvider == p.id },
-            onScan = { force ->
-                lastScanProvider = p.id
-                backend.scanProvider(p, force)
-            },
             testing = testing[p.id] == true,
             result = results[p.id],
             onEdit = { editing = p },
@@ -356,13 +330,6 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
 @Composable
 private fun ProviderCard(
     p: ClaudeProvider,
-    counts: ai.antigem.data.scan.ScanCounts,
-    verdictFor: (String) -> ClaudeProviderTestResult?,
-    scanning: Boolean,
-    scanBusy: Boolean,
-    progress: Pair<Int, Int>,
-    scanError: String?,
-    onScan: (Boolean) -> Unit,
     testing: Boolean,
     result: ClaudeProviderTestResult?,
     onEdit: () -> Unit,
@@ -371,7 +338,6 @@ private fun ProviderCard(
 ) {
     val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
     var expanded by remember(p.id) { mutableStateOf(false) }
-    var scanFilter by remember(p.id) { mutableStateOf(ScanFilter.ALL) }
     ClaudeCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -395,29 +361,18 @@ private fun ProviderCard(
         if (p.models.isEmpty()) {
             Text(L.claude.providers.noneYetOpenEditToAdd, fontSize = 11.5.sp, color = muted)
         }
-        // chips once at least one model has a verdict; the filter also hides the rows below
-        if (counts.scanned > 0) {
-            ScanFilterRow(counts, scanFilter, ClaudeAccent, { scanFilter = it })
-        }
-        val visibleModels = p.models.filter { ScanKeys.matches(verdictFor(it.id), scanFilter) }
-        (if (expanded) visibleModels else visibleModels.take(5)).forEach { m ->
+        (if (expanded) p.models else p.models.take(5)).forEach { m ->
             Column(Modifier.padding(vertical = 3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        m.name?.takeIf { it.isNotBlank() } ?: m.id, fontSize = 13.sp,
-                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
-                    )
-                    verdictFor(m.id)?.let { ScanVerdictBadge(it) }
-                }
+                Text(m.name?.takeIf { it.isNotBlank() } ?: m.id, fontSize = 13.sp)
                 Text(
                     listOfNotNull(m.id.takeIf { !m.name.isNullOrBlank() }, m.contextLabel(p) ?: L.claude.providers.contextUnknown, m.thinkingLabel(p)).joinToString(" · "),
                     fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = muted
                 )
             }
         }
-        if (visibleModels.size > 5) {
+        if (p.models.size > 5) {
             TextButton(onClick = { expanded = !expanded }) {
-                Text(if (expanded) L.claude.providers.showFewer else L.claude.providers.showAllModelscount(visibleModels.size), color = ClaudeAccent, fontSize = 12.sp)
+                Text(if (expanded) L.claude.providers.showFewer else L.claude.providers.showAllModelscount(p.models.size), color = ClaudeAccent, fontSize = 12.sp)
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -427,15 +382,7 @@ private fun ProviderCard(
                 Text(L.claude.providers.testConnection, color = ClaudeAccent)
             }
             if (testing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = ClaudeAccent)
-            TextButton(enabled = !scanBusy && p.models.isNotEmpty(), onClick = {
-                scanFilter = ScanFilter.ALL
-                onScan(counts.scanned > 0)
-            }) {
-                Text(if (counts.scanned > 0) L.modelscan.retest else L.modelscan.scanAll, color = ClaudeAccent)
-            }
         }
-        if (scanning) Text(L.modelscan.progress(progress.first, progress.second), fontSize = 11.5.sp, color = muted)
-        scanError?.let { Text(L.modelscan.error(it), fontSize = 11.5.sp, color = MaterialTheme.colorScheme.error) }
         result?.let { TestResultView(it) }
     }
 }
