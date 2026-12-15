@@ -44,16 +44,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.antigem.data.agent.opencode.OpenCodeChatBackend
-import ai.antigem.data.agent.opencode.OpenCodeCustomProvider
-import ai.antigem.data.scan.ScanFilter
-import ai.antigem.data.scan.ScanKeys
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.ui.agents.AgentSheetHeader
 import ai.antigem.ui.components.OpenCodeAccent
 import ai.antigem.ui.models.ProviderChip
 import ai.antigem.ui.models.ProviderFilterRow
-import ai.antigem.ui.scan.ScanFilterRow
-import ai.antigem.ui.scan.ScanVerdictBadge
 import ai.antigem.i18n.L
 
 /** OpenCode's model picker: every model of the connected providers, grouped by provider, with provider chips and search. */
@@ -66,16 +61,10 @@ fun OpenCodeModelSheet(backend: OpenCodeChatBackend, onOpenSettings: () -> Unit,
     val context = androidx.compose.ui.platform.LocalContext.current
     val refreshing by backend.isRefreshingModels.collectAsState()
     val error by backend.modelsError.collectAsState()
-    val scanRevision by backend.scanStore.revision.collectAsState()
-    var customProviders by remember { mutableStateOf<Map<String, OpenCodeCustomProvider>>(emptyMap()) }
-    var scanFilter by remember { mutableStateOf(ScanFilter.ALL) }
     var query by remember { mutableStateOf("") }
     // the provider chip last picked (blank = All); a provider that is gone or hidden shows All
     var filter by remember { mutableStateOf(backend.prefs.pickerProvider()) }
     LaunchedEffect(Unit) { backend.refreshModels() }
-    LaunchedEffect(Unit) {
-        backend.client.customProviders().onSuccess { list -> customProviders = list.associateBy { it.id } }
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -116,31 +105,9 @@ fun OpenCodeModelSheet(backend: OpenCodeChatBackend, onOpenSettings: () -> Unit,
                 Spacer(Modifier.height(8.dp))
             }
             error?.let { Text(it, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp)) }
-            val scannedModels = scanRevision.let { models.count { model ->
-                customProviders[model.id.substringBefore('/')]?.let { p ->
-                    backend.verdictFor(p.id, model.id.substringAfter('/'), p.base_url)
-                } != null
-            } }
-            if (scannedModels > 0) {
-                val working = models.count { model ->
-                    val p = customProviders[model.id.substringBefore('/')] ?: return@count false
-                    backend.verdictFor(p.id, model.id.substringAfter('/'), p.base_url)?.ok == true
-                }
-                val broken = models.count { model ->
-                    val p = customProviders[model.id.substringBefore('/')] ?: return@count false
-                    backend.verdictFor(p.id, model.id.substringAfter('/'), p.base_url)?.let {
-                        ai.antigem.data.scan.scanKindOf(it).isBroken
-                    } == true
-                }
-                ScanFilterRow(ai.antigem.data.scan.ScanCounts(models.size, working, broken, scannedModels), scanFilter, OpenCodeAccent,
-                    onFilterChange = { scanFilter = it })
-            }
             val shown = models.filter {
                 (shownProvider.isEmpty() || it.id.substringBefore('/') == shownProvider) &&
-                    (query.isBlank() || it.displayName.contains(query, true) || it.id.contains(query, true) || it.description.contains(query, true)) &&
-                    ScanKeys.matches(customProviders[it.id.substringBefore('/')]?.let { p ->
-                        backend.verdictFor(p.id, it.id.substringAfter('/'), p.base_url)
-                    }, scanFilter)
+                    (query.isBlank() || it.displayName.contains(query, true) || it.id.contains(query, true) || it.description.contains(query, true))
             }
             val groups = shown.groupBy { it.baseName.ifBlank { it.id.substringBefore('/') } }
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
@@ -179,9 +146,6 @@ fun OpenCodeModelSheet(backend: OpenCodeChatBackend, onOpenSettings: () -> Unit,
                                         m.description + if (m.isDefault) " · default" else "",
                                         fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f), maxLines = 1, overflow = TextOverflow.Ellipsis
                                     )
-                                }
-                                customProviders[m.id.substringBefore('/')]?.let { p ->
-                                    backend.verdictFor(p.id, m.id.substringAfter('/'), p.base_url)?.let { ScanVerdictBadge(it) }
                                 }
                                 if (isOn) Icon(Icons.Outlined.Check, null, tint = OpenCodeAccent, modifier = Modifier.size(20.dp))
                             }

@@ -481,7 +481,6 @@ func (m *Manager) Call(ctx context.Context, method, path string, body interface{
 //	GET  /api/opencode/mcp; PUT|DELETE /api/opencode/mcp/{name}   MCP servers kept in the bridge's OpenCode config
 //	GET  /api/opencode/cli/job; POST /api/opencode/cli/{install|update}   install or update OpenCode (~/.opencode/bin)
 //	POST /api/opencode/custom-providers/fetch-models   {"kind","base_url","api_key"|"id"} → an endpoint's models and what each can do
-//	POST /api/opencode/custom-providers/scan-one       {"id","kind","base_url","api_key","model"} → one probe verdict
 //	*    /api/opencode/x/{path}           relayed to OpenCode's /api/{path} (SSE included: /x/event)
 func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/opencode")
@@ -515,8 +514,6 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleInstall(w, r, strings.TrimPrefix(path, "/cli/"))
 	case path == "/custom-providers/fetch-models" && r.Method == http.MethodPost:
 		m.handleFetchModels(w, r)
-	case path == "/custom-providers/scan-one" && r.Method == http.MethodPost:
-		m.handleScanOne(w, r)
 	case path == "/custom-providers" || strings.HasPrefix(path, "/custom-providers/"):
 		m.handleCustomProviders(w, r, strings.Trim(strings.TrimPrefix(path, "/custom-providers"), "/"))
 	default:
